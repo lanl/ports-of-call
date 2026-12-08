@@ -110,6 +110,7 @@ target_sources(test_portsofcall
     test_portability.cpp
     test_array.cpp
     test_math_utils.cpp
+    test_ragged.cpp
     test_memory.cpp
     test_nqt.cpp
     test_robust_utils.cpp
