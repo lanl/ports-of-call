@@ -38,6 +38,11 @@ template <class ExecSpace>
 struct backend_kokkos {
   using memory_space = typename ExecSpace::memory_space;
 
+#ifdef KOKKOS_ENABLE_SERIAL
+  // Serial runs roots in order on the host, so depth 1 can use the exact-allocation path.
+  static constexpr bool sequential = std::is_same_v<ExecSpace, Kokkos::Serial>;
+#endif
+
   template <class U>
   using vector = Kokkos::View<U *, memory_space>;
 

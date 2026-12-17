@@ -448,3 +448,29 @@ TEST_CASE("ragged only_fill is skipped in count passes", "[ragged]") {
   REQUIRE(calls == flat.total_leaves);
 }
 #endif
+
+#if defined(PORTABILITY_STRATEGY_KOKKOS) && defined(KOKKOS_ENABLE_SERIAL)
+TEST_CASE("ragged depth 1 uses the sequential path on Kokkos::Serial", "[ragged]") {
+  static_assert(ragged_detail::is_sequential_v<ragged_kokkos::detail::backend_kokkos<Kokkos::Serial>>);
+  constexpr std::size_t n_root = 17;
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  // Host-only body: the sequential path calls it directly, never in a kernel.
+  auto flat = ragged::build_nd<double, 1>(
+      n_root,
+      [=](std::size_t i, auto &row) {
+        if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] {
+          ++*pcalls;
+          return val(i, 1);
+        }));
+      },
+      Kokkos::Serial{});
+  REQUIRE(flat.total_leaves > 0);
+  REQUIRE(calls == flat.total_leaves);
+  std::vector<double> expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    if (keep(i, 60)) expected.push_back(val(i, 1));
+  REQUIRE(std::vector<double>(flat.values_ptr(), flat.values_ptr() + flat.total_leaves) ==
+          expected);
+}
+#endif
