@@ -528,6 +528,13 @@ TEST_CASE("Variant destructor", "[Variant]") {
   REQUIRE(dtor_called);
 }
 
+// Namespace scope rather than function-local static: GCC 12 with -fsanitize=undefined
+// does not treat the address of a function-local static as a constant expression.
+namespace {
+constexpr PortsOfCall::variant<int> get_if_cv(42);
+constexpr PortsOfCall::variant<const int> get_if_const_cv(42);
+} // namespace
+
 SCENARIO("Variant Get", "[Variant]") {
   WHEN("We have an int variant") {
     PortsOfCall::variant<int, std::string> v(42);
@@ -637,10 +644,9 @@ SCENARIO("Variant Get", "[Variant]") {
       REQUIRE(ConstPtr == get_qual(PortsOfCall::get_if<int>(&v)));
 
       /* constexpr */ {
-        static constexpr PortsOfCall::variant<int> cv(42);
-        static_assert(42 == *PortsOfCall::get_if<int>(&cv), "");
+        static_assert(42 == *PortsOfCall::get_if<int>(&get_if_cv), "");
         // Check qualifier.
-        static_assert(ConstPtr == get_qual(PortsOfCall::get_if<int>(&cv)), "");
+        static_assert(ConstPtr == get_qual(PortsOfCall::get_if<int>(&get_if_cv)), "");
       }
     }
   }
@@ -653,10 +659,10 @@ SCENARIO("Variant Get", "[Variant]") {
       REQUIRE(ConstPtr == get_qual(PortsOfCall::get_if<const int>(&v)));
 
       /* constexpr */ {
-        static constexpr PortsOfCall::variant<const int> cv(42);
-        static_assert(42 == *PortsOfCall::get_if<const int>(&cv), "");
+        static_assert(42 == *PortsOfCall::get_if<const int>(&get_if_const_cv), "");
         // Check qualifier.
-        static_assert(ConstPtr == get_qual(PortsOfCall::get_if<const int>(&cv)), "");
+        static_assert(
+            ConstPtr == get_qual(PortsOfCall::get_if<const int>(&get_if_const_cv)), "");
       }
     }
   }
