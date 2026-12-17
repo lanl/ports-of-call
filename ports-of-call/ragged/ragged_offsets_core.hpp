@@ -30,59 +30,38 @@
 //
 // Backend concept required by build_nd_impl:
 //   struct Backend {
-//     template <class U> using vector = ...;        // resize(n) may leave contents uninitialized
-//     static U* raw_ptr(vector<U>&);
-//     static const U* raw_ptr(const vector<U>&);
+//     template <class U> using vector = ...;        // has size(); value semantics optional
+//     static void resize(vector<U>& v, std::size_t n); // contents may be discarded and left
+//                                                     // uninitialized (sized once per buffer)
+//     static auto raw_ptr(Vec& v);                  // U* or const U*, following Vec's constness
 //     static void for_each_index(std::size_t n, const F& f, Exec exec); // f(i), i in [0, n); may be async
 //     static std::size_t inclusive_scan(vector<Index>& v, Exec exec);   // in place; returns the
 //                                                                        // total; blocks the host
 //     static constexpr bool sequential = true;  // optional: roots run in order on the host;
 //                                               // lets DepthDims == 1 skip its offsets
 //   };
+//
+// A backend header defines, in namespace <backend>::detail,
+//   template <class Exec> using backend_for = ...;  // the Backend for an Exec argument
+//   using default_exec = ...;                       // Exec when none is passed; Exec{} is used
+// and then expands RAGGED_DETAIL_DEFINE_BACKEND_API() in namespace <backend>.
 
+#include <ports-of-call/array.hpp>
 #include <ports-of-call/portability.hpp>
 #include <ports-of-call/portable_errors.hpp>
 
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <span>
 #include <type_traits>
 #include <utility>
 
 namespace ragged_detail {
 
-// ============================================================
-// Small portable span
-// ============================================================
-
+// On device, std::span needs relaxed constexpr (nvcc: --expt-relaxed-constexpr).
 template <class T>
-struct span {
-  using element_type = T;
-  using value_type = std::remove_cv_t<T>;
-  using size_type = std::size_t;
-  using difference_type = std::ptrdiff_t;
-  using pointer = T *;
-  using reference = T &;
-
-  pointer p = nullptr;
-  size_type n = 0;
-
-  PORTABLE_FORCEINLINE_FUNCTION constexpr span() noexcept = default;
-  PORTABLE_FORCEINLINE_FUNCTION constexpr span(pointer ptr, size_type len) noexcept
-      : p(ptr), n(len) {}
-
-  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer data() const noexcept { return p; }
-  PORTABLE_FORCEINLINE_FUNCTION constexpr size_type size() const noexcept { return n; }
-  PORTABLE_FORCEINLINE_FUNCTION constexpr size_type extent(const int d) const noexcept {
-    return (d == 0) ? n : 0u;
-  }
-
-  PORTABLE_FORCEINLINE_FUNCTION constexpr reference operator[](size_type i) const noexcept {
-    return p[i];
-  }
-  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer begin() const noexcept { return p; }
-  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer end() const noexcept { return p + n; }
-};
+using span = std::span<T>;
 
 // ============================================================
 // only_fill(row, f): f() in the fill pass, a default-constructed dummy in count passes
@@ -112,11 +91,9 @@ struct NoOpElem {
   }
 };
 
-// Device-friendly table of per-level offsets pointers. p[d] is valid for d = 1..Depth-1.
+// Device-friendly table of per-level offsets pointers. Entry d is valid for d = 1..Depth-1.
 template <class Index, int Depth>
-struct offsets_table {
-  const Index *p[Depth]{};
-};
+using offsets_table = PortsOfCall::array<const Index *, Depth>;
 
 // ============================================================
 // Read access: node views over finished offsets
@@ -133,7 +110,7 @@ struct NodeView {
   Index b, e;
 
   PORTABLE_FORCEINLINE_FUNCTION NodeView(const offsets_table<Index, Depth> &o, E *v, Index node)
-      : off(o), values(v), b(o.p[Cur][node]), e(o.p[Cur][node + 1]) {}
+      : off(o), values(v), b(o[Cur][node]), e(o[Cur][node + 1]) {}
 
   PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
   PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
@@ -205,7 +182,7 @@ struct CountRow {
 
   PORTABLE_FORCEINLINE_FUNCTION CountRow(const offsets_table<Index, Depth> &o, Index *c, Index node)
       : off(o), counts(c), id(node) {
-    if constexpr (Cur < Target) id = o.p[Cur][node];
+    if constexpr (Cur < Target) id = o[Cur][node];
   }
   CountRow(const CountRow &) = delete;
   CountRow &operator=(const CountRow &) = delete;
@@ -402,8 +379,8 @@ struct CountKernel {
       // [0, n_Target), so no separate fill pass is needed.
       Index lo = static_cast<Index>(i), hi = static_cast<Index>(i + 1);
       for (int d = 1; d < Target; ++d) {
-        lo = off.p[d][lo];
-        hi = off.p[d][hi];
+        lo = off[d][lo];
+        hi = off[d][hi];
       }
       for (Index k = lo; k < hi; ++k)
         counts[k] = 0;
@@ -486,7 +463,7 @@ struct ContiguousRaggedOffsets {
     } else {
       RootView<E, DepthDims, Index> r;
       for (int d = 1; d < DepthDims; ++d)
-        r.off.p[d] = Backend::raw_ptr(self.offsets[d]);
+        r.off[d] = Backend::raw_ptr(self.offsets[d]);
       r.values = v;
       r.n_root = self.n_root;
       return r;
@@ -509,13 +486,13 @@ template <class Backend, class T, int Depth, int Level, class Index, class Body,
 std::size_t count_level(typename Backend::template vector<Index> &level_off,
                         offsets_table<Index, Depth> &off, const std::size_t n_nodes,
                         const std::size_t n_root, const Body &body, Exec exec) {
-  level_off.resize(n_nodes + 1);
+  Backend::resize(level_off, n_nodes + 1);
   Index *p = Backend::raw_ptr(level_off);
   Backend::for_each_index(n_root, CountKernel<T, Depth, Level, Index, Body>{off, p, body},
                           exec);
   const std::size_t total = Backend::inclusive_scan(level_off, exec);
   require_fits<Index>(total);
-  off.p[Level] = p;
+  off[Level] = p;
   return total;
 }
 
@@ -544,7 +521,7 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
     require_fits<Index>(total);
 
     // 2. Allocate once, exactly: this buffer is the only allocation of the build.
-    out.values.resize(total);
+    Backend::resize(out.values, total);
 
     // 3. Fill: rows are written back to back in root order, as counted.
     std::size_t pos = 0;
@@ -582,7 +559,7 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
     }(std::make_integer_sequence<int, DepthDims - 1>{});
 
     out.total_leaves = n_nodes;
-    out.values.resize(n_nodes);
+    Backend::resize(out.values, n_nodes);
     Backend::for_each_index(
         n_root, FillKernel<T, DepthDims, Index, Body>{off, Backend::raw_ptr(out.values), body},
         exec);
@@ -591,3 +568,25 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
 }
 
 } // namespace ragged_detail
+
+// Public names of a backend namespace: span, only_fill, ContiguousRagged and build_nd.
+// Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
+// by the std backend); backends whose Backend does not depend on it map every Exec to one type.
+#define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
+  template <class T>                                                                           \
+  using span = ::ragged_detail::span<T>;                                                       \
+                                                                                               \
+  using ::ragged_detail::only_fill;                                                            \
+                                                                                               \
+  template <class T, int DepthDims, class Index = std::size_t,                                 \
+            class Exec = detail::default_exec>                                                 \
+  using ContiguousRagged = ::ragged_detail::ContiguousRaggedOffsets<detail::backend_for<Exec>, \
+                                                                    T, DepthDims, Index>;      \
+                                                                                               \
+  template <class T, int DepthDims, class Index = std::size_t,                                 \
+            class Exec = detail::default_exec, class Body>                                     \
+  auto build_nd(const std::size_t n_root, const Body &body, const Exec &exec = Exec{})         \
+      -> ContiguousRagged<T, DepthDims, Index, Exec> {                                         \
+    return ::ragged_detail::build_nd_impl<detail::backend_for<Exec>, T, DepthDims, Index>(     \
+        n_root, body, exec);                                                                   \
+  }

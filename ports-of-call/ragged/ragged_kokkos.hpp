@@ -8,7 +8,8 @@
 //   * ragged_kokkos::span<T>
 //   * ragged_kokkos::ContiguousRagged<T,DepthDims,Index,ExecSpace>
 //
-// The fill pass is asynchronous on `exec`: fence it before touching values from the host.
+// The fill pass is asynchronous on `exec`: fence it (exec.fence() or PORTABLE_FENCE()) before
+// touching values from the host.
 
 #include <Kokkos_Core.hpp>
 
@@ -16,6 +17,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace ragged_kokkos {
@@ -37,80 +39,54 @@ struct backend_kokkos {
   using memory_space = typename ExecSpace::memory_space;
 
   template <class U>
-  struct view_vector {
-    using value_type = U;
-    using view_type = Kokkos::View<U *, memory_space>;
-
-    view_type v{};
-
-    std::size_t size() const noexcept { return static_cast<std::size_t>(v.extent(0)); }
-
-    void resize(const std::size_t n) {
-      v = view_type(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ragged_kokkos_vec"), n);
-    }
-  };
+  using vector = Kokkos::View<U *, memory_space>;
 
   template <class U>
-  using vector = view_vector<U>;
+  static void resize(vector<U> &v, const std::size_t n) {
+    v = vector<U>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "ragged_kokkos_vec"), n);
+  }
 
   template <class Vec>
-  static auto raw_ptr(const Vec &vv) {
-    return vv.v.data();
+  static auto raw_ptr(const Vec &v) {
+    return v.data();
   }
 
   // 32-bit loop indices are cheaper on GPUs; fall back to 64-bit for huge ranges.
-  template <class I>
-  using policy = Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<I>>;
-  static bool fits_int(const std::size_t n) {
-    return n <= static_cast<std::size_t>((std::numeric_limits<int>::max)());
+  // Calls launch(policy) with a RangePolicy over [0, n).
+  template <class Launch>
+  static void with_policy(const std::size_t n, const ExecSpace &exec, const Launch &launch) {
+    if (n <= static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+      launch(Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<int>>(exec, 0, static_cast<int>(n)));
+    } else {
+      launch(Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<std::size_t>>(exec, 0, n));
+    }
   }
 
   template <class Vec>
-  static std::size_t inclusive_scan(Vec &vv, const ExecSpace &exec) {
-    using view_t = typename Vec::view_type;
-    const std::size_t n = vv.size();
+  static std::size_t inclusive_scan(Vec &v, const ExecSpace &exec) {
     std::size_t total = 0;
     // Scalar result: blocks until the scan is done.
-    if (fits_int(n)) {
-      Kokkos::parallel_scan("ragged_kokkos_scan", policy<int>(exec, 0, static_cast<int>(n)),
-                            ScanFunctor<view_t, int>{vv.v}, total);
-    } else {
-      Kokkos::parallel_scan("ragged_kokkos_scan", policy<std::size_t>(exec, 0, n),
-                            ScanFunctor<view_t, std::size_t>{vv.v}, total);
-    }
+    with_policy(v.size(), exec, [&](const auto &policy) {
+      using index_t = typename std::decay_t<decltype(policy)>::index_type;
+      Kokkos::parallel_scan("ragged_kokkos_scan", policy, ScanFunctor<Vec, index_t>{v}, total);
+    });
     return total;
   }
 
   template <class F>
   static void for_each_index(const std::size_t n, const F &f, const ExecSpace &exec) {
-    if (fits_int(n)) {
-      Kokkos::parallel_for("ragged_kokkos_for_each", policy<int>(exec, 0, static_cast<int>(n)),
-                           f);
-    } else {
-      Kokkos::parallel_for("ragged_kokkos_for_each", policy<std::size_t>(exec, 0, n), f);
-    }
+    with_policy(n, exec, [&](const auto &policy) {
+      Kokkos::parallel_for("ragged_kokkos_for_each", policy, f);
+    });
   }
 };
 
+template <class ExecSpace>
+using backend_for = backend_kokkos<ExecSpace>;
+using default_exec = Kokkos::DefaultExecutionSpace;
+
 } // namespace detail
 
-template <class T>
-using span = ::ragged_detail::span<T>;
-
-using ::ragged_detail::only_fill;
-
-template <class T, int DepthDims, class Index = std::size_t,
-          class ExecSpace = Kokkos::DefaultExecutionSpace>
-using ContiguousRagged =
-    ::ragged_detail::ContiguousRaggedOffsets<detail::backend_kokkos<ExecSpace>, T, DepthDims,
-                                             Index>;
-
-template <class T, int DepthDims, class Index = std::size_t,
-          class ExecSpace = Kokkos::DefaultExecutionSpace, class Body>
-auto build_nd(const std::size_t n_root, const Body &body, const ExecSpace &exec = ExecSpace{})
-    -> ContiguousRagged<T, DepthDims, Index, ExecSpace> {
-  return ::ragged_detail::build_nd_impl<detail::backend_kokkos<ExecSpace>, T, DepthDims, Index>(
-      n_root, body, exec);
-}
+RAGGED_DETAIL_DEFINE_BACKEND_API()
 
 } // namespace ragged_kokkos

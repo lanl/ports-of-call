@@ -57,7 +57,7 @@ std::vector<U> to_host(const U *p, std::size_t n) {
 
 template <class Rag>
 auto offsets_host(const Rag &r, int level) {
-  return to_host(r.root().off.p[level], r.offsets[level].size());
+  return to_host(r.root().off[level], r.offsets[level].size());
 }
 
 // Expected leaf values of a depth-2 build, concatenated in root order.
@@ -389,8 +389,8 @@ TEST_CASE("ragged values_ptr / offsets_ptr expose the allocations", "[ragged]") 
     REQUIRE(rag.values_ptr() == root.values);
     REQUIRE(crag.values_ptr() == root.values);
     for (int d = 1; d < 3; ++d) {
-      REQUIRE(rag.offsets_ptr(d) == root.off.p[d]);
-      REQUIRE(crag.offsets_ptr(d) == root.off.p[d]);
+      REQUIRE(rag.offsets_ptr(d) == root.off[d]);
+      REQUIRE(crag.offsets_ptr(d) == root.off[d]);
     }
 
     // Contents read through the pointers.

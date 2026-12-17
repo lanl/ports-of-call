@@ -8,7 +8,8 @@
 //   * ragged_thrust::span<T>
 //   * ragged_thrust::ContiguousRagged<T,DepthDims,Index>
 //
-// The fill pass is asynchronous on `stream`: synchronize it before touching values.
+// The fill pass is asynchronous on `stream`: synchronize it (cudaStreamSynchronize, or
+// PORTABLE_FENCE() for the device-wide fence) before touching values.
 // Index overflow is not detected by this backend (the scan accumulates in Index).
 // Define RAGGED_THRUST_USE_HOST to build with thrust::host_vector / thrust::host.
 
@@ -24,7 +25,6 @@
 #if defined(RAGGED_THRUST_USE_HOST)
 #include <thrust/host_vector.h>
 #else
-#include <thrust/device_allocator.h>
 #include <thrust/device_vector.h>
 #if defined(__CUDACC__)
 #include <cuda_runtime_api.h>
@@ -42,7 +42,6 @@ namespace detail {
 #if defined(RAGGED_THRUST_USE_HOST)
 
 using stream_t = int;
-inline stream_t default_stream() { return 0; }
 inline auto policy(stream_t) { return thrust::host; }
 
 template <class U>
@@ -60,29 +59,9 @@ inline auto policy(stream_t s) { return thrust::hip::par.on(s); }
 using stream_t = int;
 inline auto policy(stream_t) { return thrust::device; }
 #endif
-inline stream_t default_stream() { return stream_t{}; }
-
-// Skips value-initialization on resize (Thrust's uninitialized_vector idiom): the builder
-// writes every element it needs, and an initialization kernel on the default stream could
-// otherwise race with work on a non-blocking `stream`.
-template <class U>
-struct uninitialized_allocator : thrust::device_allocator<U> {
-  __host__ uninitialized_allocator() {}
-  __host__ uninitialized_allocator(const uninitialized_allocator &other)
-      : thrust::device_allocator<U>(other) {}
-  __host__ ~uninitialized_allocator() {}
-  uninitialized_allocator &operator=(const uninitialized_allocator &) = default;
-
-  template <class V>
-  struct rebind {
-    using other = uninitialized_allocator<V>;
-  };
-
-  __host__ __device__ void construct(U *) {}
-};
 
 template <class U>
-using vector_t = thrust::device_vector<U, uninitialized_allocator<U>>;
+using vector_t = thrust::device_vector<U>;
 
 #endif // host/device
 
@@ -90,13 +69,16 @@ struct backend_thrust {
   template <class U>
   using vector = vector_t<U>;
 
-  template <class Vec>
-  static auto raw_ptr(Vec &v) {
-    return thrust::raw_pointer_cast(v.data());
+  // no_init skips the value-initialization kernel (requires CCCL >= 2.8): the builder writes
+  // every element it needs, and that kernel would run on the default stream, where it could
+  // race with work on a non-blocking `stream`.
+  template <class U>
+  static void resize(vector<U> &v, const std::size_t n) {
+    v.resize(n, thrust::no_init);
   }
 
   template <class Vec>
-  static auto raw_ptr(const Vec &v) {
+  static auto raw_ptr(Vec &v) {
     return thrust::raw_pointer_cast(v.data());
   }
 
@@ -127,23 +109,12 @@ struct backend_thrust {
   }
 };
 
+template <class>
+using backend_for = backend_thrust;
+using default_exec = stream_t;
+
 } // namespace detail
 
-template <class T>
-using span = ::ragged_detail::span<T>;
-
-using ::ragged_detail::only_fill;
-
-template <class T, int DepthDims, class Index = std::size_t>
-using ContiguousRagged =
-    ::ragged_detail::ContiguousRaggedOffsets<detail::backend_thrust, T, DepthDims, Index>;
-
-template <class T, int DepthDims, class Index = std::size_t, class Stream = detail::stream_t,
-          class Body>
-auto build_nd(const std::size_t n_root, const Body &body,
-              Stream stream = detail::default_stream()) -> ContiguousRagged<T, DepthDims, Index> {
-  return ::ragged_detail::build_nd_impl<detail::backend_thrust, T, DepthDims, Index>(
-      n_root, body, stream);
-}
+RAGGED_DETAIL_DEFINE_BACKEND_API()
 
 } // namespace ragged_thrust
