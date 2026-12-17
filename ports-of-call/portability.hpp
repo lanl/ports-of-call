@@ -60,9 +60,8 @@
 #define PORTABLE_FENCE(...) Kokkos::fence(__VA_ARGS__)
 #else
 #ifdef PORTABILITY_STRATEGY_CUDA
-// currently error out on cuda since its not implemented
-#error "CUDA portability strategy not yet implemented"
-#include "cuda.h"
+// CUDA portability strategy using raw CUDA and Thrust
+#include <cuda_runtime.h>
 #define PORTABLE_FUNCTION __host__ __device__
 #define PORTABLE_INLINE_FUNCTION __host__ __device__ inline
 #define PORTABLE_FORCEINLINE_FUNCTION __host__ __device__ POC_ALWAYS_INLINE
@@ -151,12 +150,13 @@ inline auto portableMalloc([[maybe_unused]] E e, std::size_t size_bytes) {
 #ifdef PORTABILITY_STRATEGY_KOKKOS
   ret = Kokkos::kokkos_malloc<typename E::memory_space>(size_bytes);
 #elif defined(PORTABILITY_STRATEGY_CUDA)
-  if constexpr (std::is_same_v < E, Exec::Device) {
-    cudaError_t e = cudaMalloc(&ret, size_bytes);
-  } else if constexpr (std::is_same_v < E, Exec::Host) {
-    ret = malloc(size_bytes);
+  static_assert(std::is_same_v<E, Exec::Device> || std::is_same_v<E, Exec::Host>,
+                "portableMalloc: unsupported execution space");
+  if constexpr (std::is_same_v<E, Exec::Device>) {
+    // nullptr on failure, like std::malloc.
+    if (cudaMalloc(&ret, size_bytes) != cudaSuccess) ret = nullptr;
   } else {
-    throw
+    ret = std::malloc(size_bytes);
   }
 #else  // PORTABILITY_STRATEGY_NONE
   ret = std::malloc(size_bytes);
@@ -173,8 +173,8 @@ void portableFree([[maybe_unused]] E e, T *p) {
 #ifdef PORTABILITY_STRATEGY_KOKKOS
   Kokkos::kokkos_free<typename E::memory_space>(p);
 #elif defined(PORTABILITY_STRATEGY_CUDA)
-  if constexpr (std::is_same_v<E, Device>) {
-    cudaError_t e = cudaFree(p);
+  if constexpr (std::is_same_v<E, Exec::Device>) {
+    cudaFree(p);
   } else {
     std::free(p);
   }

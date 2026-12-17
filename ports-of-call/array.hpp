@@ -93,7 +93,7 @@ struct array {
   typename array_detail::bits<T, N>::type arr{};
 
   //! Index operator that returns a reference to the desired element.
-  PORTABLE_FUNCTION constexpr reference operator[](size_type index) {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr reference operator[](size_type index) {
     return array_detail::bits<T, N>::ref_access(arr, index);
   }
 
@@ -106,7 +106,7 @@ struct array {
   }
 
   //! Index operator that returns a const reference to the desired element.
-  PORTABLE_FUNCTION constexpr const_reference operator[](size_type index) const {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr const_reference operator[](size_type index) const {
     return array_detail::bits<T, N>::ref_access(arr, index);
   }
 
@@ -141,12 +141,12 @@ struct array {
   }
 
   //! get pointer to underlying data of array
-  PORTABLE_FUNCTION constexpr pointer data() {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer data() {
     return array_detail::bits<T, N>::ptr_access(arr);
   }
 
   //! get pointer to underlying data of const array
-  PORTABLE_FUNCTION constexpr const_pointer data() const {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr const_pointer data() const {
     return array_detail::bits<T, N>::ptr_access(arr);
   }
 

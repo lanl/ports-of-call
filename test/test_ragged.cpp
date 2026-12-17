@@ -1,0 +1,476 @@
+// © (or copyright) 2019-2026. Triad National Security, LLC. All rights
+// reserved.  This program was produced under U.S. Government contract
+// 89233218CNA000001 for Los Alamos National Laboratory (LANL), which is
+// operated by Triad National Security, LLC for the U.S.  Department of
+// Energy/National Nuclear Security Administration. All rights in the
+// program are reserved by Triad National Security, LLC, and the
+// U.S. Department of Energy/National Nuclear Security
+// Administration. The Government is granted for itself and others acting
+// on its behalf a nonexclusive, paid-up, irrevocable worldwide license
+// in this material to reproduce, prepare derivative works, distribute
+// copies to the public, perform publicly and display publicly, and to
+// permit others to do so.
+
+// This file was generated in part with generative AI
+
+// Tests for ports-of-call/ragged.hpp against whichever backend the portability strategy
+// selects. Host checks copy offsets/values back; device checks walk root() in a kernel.
+
+#include <ports-of-call/portability.hpp>
+#include <ports-of-call/ragged.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <vector>
+
+#ifndef CATCH_CONFIG_FAST_COMPILE
+#define CATCH_CONFIG_FAST_COMPILE
+#include <catch2/catch_test_macros.hpp>
+#endif
+
+namespace ragged = PortsOfCall::ragged;
+
+namespace {
+
+// Shapes include empty rows and empty subtrees.
+PORTABLE_INLINE_FUNCTION std::size_t n_a(std::size_t i) { return (i * 7) % 5; }
+PORTABLE_INLINE_FUNCTION std::size_t n_b(std::size_t i, std::size_t j) { return (i + 2 * j) % 4; }
+PORTABLE_INLINE_FUNCTION std::size_t n_c(std::size_t i, std::size_t j, std::size_t k) {
+  return (i + j + k) % 3;
+}
+// Hashed mask keeping roughly pct% of indices, scattered so kept runs have gaps.
+PORTABLE_INLINE_FUNCTION bool keep(std::size_t i, unsigned pct) {
+  return ((std::uint64_t(i) * 0x9E3779B97F4A7C15ull) >> 32) % 100 < pct;
+}
+PORTABLE_INLINE_FUNCTION double val(std::size_t i, std::size_t j, std::size_t k = 0,
+                                    std::size_t l = 0) {
+  return 1.0e6 * double(i) + 1.0e4 * double(j) + 1.0e2 * double(k) + double(l);
+}
+
+template <class U>
+std::vector<U> to_host(const U *p, std::size_t n) {
+  std::vector<U> h(n);
+  if (n > 0) portableCopyToHost(h.data(), p, n * sizeof(U));
+  return h;
+}
+
+template <class Rag>
+auto offsets_host(const Rag &r, int level) {
+  return to_host(r.root().off[level], r.offsets[level].size());
+}
+
+// Expected leaf values of a depth-2 build, concatenated in root order.
+std::vector<double> expected_rows(std::size_t n_root) {
+  std::vector<double> e;
+  for (std::size_t i = 0; i < n_root; ++i)
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      e.push_back(val(i, j));
+  return e;
+}
+
+template <class Rag>
+void check_depth2(const Rag &rag, std::size_t n_root) {
+  const auto off = offsets_host(rag, 1);
+  const auto vals = to_host(rag.root().values, rag.total_leaves);
+  REQUIRE(off.size() == n_root + 1);
+  REQUIRE(off[0] == 0);
+  for (std::size_t i = 0; i < n_root; ++i)
+    REQUIRE(std::size_t(off[i + 1] - off[i]) == n_a(i));
+  REQUIRE(vals == expected_rows(n_root));
+
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth2 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto row = root[i];
+        if (row.size() != n_a(i) || row.extent(0) != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < row.size(); ++j)
+          if (row[j] != val(i, j) || row.data()[j] != val(i, j) || row.leaf_span()[j] != val(i, j))
+            ++fail;
+      },
+      nfail);
+  REQUIRE(nfail == 0);
+}
+
+template <class Rag>
+void check_depth3(const Rag &rag, std::size_t n_root) {
+  const auto off1 = offsets_host(rag, 1);
+  const auto off2 = offsets_host(rag, 2);
+  const auto vals = to_host(rag.root().values, rag.total_leaves);
+  REQUIRE(off1.size() == n_root + 1);
+  REQUIRE(off2.size() == std::size_t(off1.back()) + 1);
+  REQUIRE(std::size_t(off2.back()) == vals.size());
+  for (std::size_t i = 0; i < n_root; ++i) {
+    REQUIRE(std::size_t(off1[i + 1] - off1[i]) == n_a(i));
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      const std::size_t node = off1[i] + j;
+      REQUIRE(std::size_t(off2[node + 1] - off2[node]) == n_b(i, j));
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        REQUIRE(vals[off2[node] + k] == val(i, j, k));
+    }
+  }
+
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth3 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto row = root[i];
+        if (row.size() != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < row.size(); ++j) {
+          auto leaf = row[j];
+          if (leaf.size() != n_b(i, j)) ++fail;
+          for (std::size_t k = 0; k < leaf.size(); ++k)
+            if (leaf[k] != val(i, j, k)) ++fail;
+        }
+      },
+      nfail);
+  REQUIRE(nfail == 0);
+}
+
+} // namespace
+
+TEST_CASE("ragged depth 1 concatenates rows", "[ragged]") {
+  constexpr std::size_t n_root = 37;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+    });
+    REQUIRE(rag.n_root == n_root);
+    REQUIRE(rag.total_leaves == expected_rows(n_root).size());
+    REQUIRE(rag.root().size() == rag.total_leaves);
+    REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected_rows(n_root));
+    for (const auto &o : rag.offsets)
+      REQUIRE(o.size() == 0);
+  }
+  SECTION("push_back") {
+    auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected_rows(n_root));
+  }
+}
+
+TEST_CASE("ragged depth 1 matches a masked std::vector push_back loop", "[ragged]") {
+  // Large enough for many growth steps in single-pass backends.
+  constexpr std::size_t n_root = 100003;
+  for (const unsigned pct : {0u, 10u, 60u, 100u}) {
+    DYNAMIC_SECTION("keep " << pct << "%") {
+      std::vector<double> expected;
+      for (std::size_t i = 0; i < n_root; ++i)
+        if (keep(i, pct)) expected.push_back(val(i, 1));
+
+      auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        if (keep(i, pct)) row.push_back(ragged::only_fill(row, [&] { return val(i, 1); }));
+      });
+      REQUIRE(rag.n_root == n_root);
+      REQUIRE(rag.total_leaves == expected.size());
+      REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected);
+    }
+  }
+}
+
+TEST_CASE("ragged depth 2", "[ragged]") {
+  constexpr std::size_t n_root = 41;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("push_back") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("resize then push_back appends") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      const std::size_t half = n_a(i) / 2;
+      row.resize(half);
+      for (std::size_t j = 0; j < half; ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+      for (std::size_t j = half; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("32-bit Index") {
+    auto rag = ragged::build_nd<double, 2, std::uint32_t>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+        });
+    static_assert(std::is_same_v<decltype(rag)::index_type, std::uint32_t>);
+    check_depth2(rag, n_root);
+  }
+}
+
+TEST_CASE("ragged depth 3", "[ragged]") {
+  constexpr std::size_t n_root = 29;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        child.resize(n_b(i, j));
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+      }
+    });
+    check_depth3(rag, n_root);
+  }
+  SECTION("emplace_back + push_back") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row.emplace_back();
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child.push_back(ragged::only_fill(child, [&] { return val(i, j, k); }));
+      }
+    });
+    check_depth3(rag, n_root);
+  }
+  SECTION("children filled out of order") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t jj = n_a(i); jj-- > 0;) {
+        auto child = row[jj];
+        for (std::size_t k = 0; k < n_b(i, jj); ++k)
+          child.push_back(ragged::only_fill(child, [&] { return val(i, jj, k); }));
+      }
+    });
+    check_depth3(rag, n_root);
+  }
+  SECTION("8-bit Index") {
+    // Small enough that every level fits in uint8_t.
+    auto rag = ragged::build_nd<double, 3, std::uint8_t>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.resize(n_a(i));
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row[j];
+            child.resize(n_b(i, j));
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+          }
+        });
+    check_depth3(rag, n_root);
+  }
+}
+
+TEST_CASE("ragged depth 4", "[ragged]") {
+  constexpr std::size_t n_root = 23;
+  auto rag = ragged::build_nd<double, 4, std::uint32_t>(
+      n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        row.resize(n_a(i));
+        for (std::size_t j = 0; j < n_a(i); ++j) {
+          auto mid = row[j];
+          for (std::size_t k = 0; k < n_b(i, j); ++k) {
+            auto leaf = mid.emplace_back();
+            leaf.resize(n_c(i, j, k));
+            for (std::size_t l = 0; l < n_c(i, j, k); ++l)
+              leaf[l] = ragged::only_fill(leaf, [&] { return val(i, j, k, l); });
+          }
+        }
+      });
+
+  std::size_t n2 = 0, n3 = 0, n4 = 0;
+  std::vector<double> expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    for (std::size_t j = 0; j < n_a(i); ++j, ++n2)
+      for (std::size_t k = 0; k < n_b(i, j); ++k, ++n3)
+        for (std::size_t l = 0; l < n_c(i, j, k); ++l, ++n4)
+          expected.push_back(val(i, j, k, l));
+  REQUIRE(rag.offsets[1].size() == n_root + 1);
+  REQUIRE(rag.offsets[2].size() == n2 + 1);
+  REQUIRE(rag.offsets[3].size() == n3 + 1);
+  REQUIRE(rag.total_leaves == n4);
+  REQUIRE(to_host(rag.root().values, rag.total_leaves) == expected);
+
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth4 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto a = root[i];
+        if (a.size() != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < a.size(); ++j) {
+          auto b = a[j];
+          if (b.size() != n_b(i, j)) ++fail;
+          for (std::size_t k = 0; k < b.size(); ++k) {
+            auto c = b[k];
+            if (c.size() != n_c(i, j, k)) ++fail;
+            for (std::size_t l = 0; l < c.size(); ++l)
+              if (c[l] != val(i, j, k, l)) ++fail;
+          }
+        }
+      },
+      nfail);
+  REQUIRE(nfail == 0);
+}
+
+TEST_CASE("ragged degenerate shapes", "[ragged]") {
+  SECTION("no roots") {
+    auto rag = ragged::build_nd<double, 3>(0, PORTABLE_LAMBDA(std::size_t, auto &row) {
+      row.resize(3);
+    });
+    REQUIRE(rag.n_root == 0);
+    REQUIRE(rag.total_leaves == 0);
+    REQUIRE(rag.root().size() == 0);
+  }
+  SECTION("all rows empty") {
+    constexpr std::size_t n_root = 9;
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t, auto &) {});
+    REQUIRE(rag.total_leaves == 0);
+    REQUIRE(rag.values.size() == 0);
+    const auto off1 = offsets_host(rag, 1);
+    REQUIRE(off1 == std::vector<std::size_t>(n_root + 1, 0));
+    REQUIRE(offsets_host(rag, 2) == std::vector<std::size_t>{0});
+  }
+  SECTION("empty leaves only") {
+    constexpr std::size_t n_root = 9;
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(i % 3);
+    });
+    REQUIRE(rag.total_leaves == 0);
+    const auto off2 = offsets_host(rag, 2);
+    REQUIRE(off2.size() == 9 + 1); // 0+1+2 per three roots
+    REQUIRE(off2 == std::vector<std::size_t>(off2.size(), 0));
+  }
+}
+
+TEST_CASE("ragged destroy releases storage", "[ragged]") {
+  auto rag = ragged::build_nd<double, 2>(11, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    row.resize(n_a(i));
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+  });
+  REQUIRE(rag.values.size() > 0);
+  rag.destroy();
+  REQUIRE(rag.n_root == 0);
+  REQUIRE(rag.total_leaves == 0);
+  REQUIRE(rag.values.size() == 0);
+  REQUIRE(rag.offsets[1].size() == 0);
+}
+
+template <class R>
+concept has_offsets_ptr = requires(R &r) { r.offsets_ptr(1); };
+
+TEST_CASE("ragged values_ptr / offsets_ptr expose the allocations", "[ragged]") {
+  constexpr std::size_t n_root = 23;
+  SECTION("depth 3") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        child.resize(n_b(i, j));
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+      }
+    });
+    const auto &crag = rag;
+    static_assert(std::is_same_v<decltype(rag.values_ptr()), double *>);
+    static_assert(std::is_same_v<decltype(crag.values_ptr()), const double *>);
+    static_assert(std::is_same_v<decltype(rag.offsets_ptr(1)), std::size_t *>);
+    static_assert(std::is_same_v<decltype(crag.offsets_ptr(1)), const std::size_t *>);
+
+    // Same allocations that root() views.
+    const auto root = crag.root();
+    REQUIRE(rag.values_ptr() == root.values);
+    REQUIRE(crag.values_ptr() == root.values);
+    for (int d = 1; d < 3; ++d) {
+      REQUIRE(rag.offsets_ptr(d) == root.off[d]);
+      REQUIRE(crag.offsets_ptr(d) == root.off[d]);
+    }
+
+    // Contents read through the pointers.
+    const auto off1 = to_host(crag.offsets_ptr(1), rag.offsets[1].size());
+    const auto off2 = to_host(crag.offsets_ptr(2), rag.offsets[2].size());
+    REQUIRE(off1.size() == n_root + 1);
+    REQUIRE(off2.size() == std::size_t(off1.back()) + 1);
+    REQUIRE(std::size_t(off2.back()) == rag.total_leaves);
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          expected.push_back(val(i, j, k));
+    REQUIRE(to_host(crag.values_ptr(), rag.total_leaves) == expected);
+  }
+  SECTION("depth 1 has values_ptr only") {
+    auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] { return val(i, 1); }));
+    });
+    static_assert(!has_offsets_ptr<decltype(flat)>);
+    REQUIRE(flat.values_ptr() == flat.root().data());
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      if (keep(i, 60)) expected.push_back(val(i, 1));
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected);
+  }
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged only_fill is skipped in count passes", "[ragged]") {
+  constexpr std::size_t n_root = 17;
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      auto child = row.emplace_back();
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        child.push_back(ragged::only_fill(child, [&] {
+          ++*pcalls;
+          return val(i, j, k);
+        }));
+    }
+  });
+  REQUIRE(calls == rag.total_leaves);
+
+  // Depth 1 has its own count pass on sequential backends.
+  calls = 0;
+  auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] {
+      ++*pcalls;
+      return val(i, 1);
+    }));
+  });
+  REQUIRE(flat.total_leaves > 0);
+  REQUIRE(calls == flat.total_leaves);
+}
+#endif
+
+#if defined(PORTABILITY_STRATEGY_KOKKOS) && defined(KOKKOS_ENABLE_SERIAL)
+TEST_CASE("ragged depth 1 uses the sequential path on Kokkos::Serial", "[ragged]") {
+  static_assert(ragged_detail::is_sequential_v<ragged_kokkos::detail::backend_kokkos<Kokkos::Serial>>);
+  constexpr std::size_t n_root = 17;
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  // Host-only body: the sequential path calls it directly, never in a kernel.
+  auto flat = ragged::build_nd<double, 1>(
+      n_root,
+      [=](std::size_t i, auto &row) {
+        if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] {
+          ++*pcalls;
+          return val(i, 1);
+        }));
+      },
+      Kokkos::Serial{});
+  REQUIRE(flat.total_leaves > 0);
+  REQUIRE(calls == flat.total_leaves);
+  std::vector<double> expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    if (keep(i, 60)) expected.push_back(val(i, 1));
+  REQUIRE(std::vector<double>(flat.values_ptr(), flat.values_ptr() + flat.total_leaves) ==
+          expected);
+}
+#endif

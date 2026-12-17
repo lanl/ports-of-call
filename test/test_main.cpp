@@ -19,6 +19,20 @@
 #include <Kokkos_Core.hpp>
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#define POC_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define POC_TEST_ASAN 1
+#endif
+#endif
+
+#ifdef POC_TEST_ASAN
+// The pool tests request impossibly large allocations and expect malloc to return null;
+// by default ASan aborts instead. ASAN_OPTIONS from the environment still overrides this.
+extern "C" const char *__asan_default_options() { return "allocator_may_return_null=1"; }
+#endif
+
 int main(int argc, char *argv[]) {
 #ifdef PORTABILITY_STRATEGY_KOKKOS
   Kokkos::initialize();
