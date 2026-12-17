@@ -137,6 +137,7 @@ target_sources(test_portsofcall
     test_array.cpp
     test_math_utils.cpp
     test_ragged.cpp
+    test_ragged_benchmark.cpp
     test_memory.cpp
     test_nqt.cpp
     test_robust_utils.cpp
@@ -153,6 +154,7 @@ if (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
     test_array.cpp
     test_math_utils.cpp
     test_ragged.cpp
+    test_ragged_benchmark.cpp
     test_memory.cpp
     test_nqt.cpp
     test_robust_utils.cpp
