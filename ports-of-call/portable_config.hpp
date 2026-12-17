@@ -49,6 +49,15 @@
 #define POC_ALWAYS_INLINE inline
 #endif
 
+#if __has_attribute(noinline) || defined(__GNUC__)
+// Not the __noinline__ spelling: CUDA and HIP headers define __noinline__ as a macro.
+#define POC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define POC_NOINLINE __declspec(noinline)
+#else
+#define POC_NOINLINE
+#endif
+
 #if __has_builtin(__builtin_addressof) || (defined(__GNUC__) && __GNUC__ >= 7) ||        \
     defined(_MSC_VER)
 #define PORTABLE_HAS_BUILTIN_ADDRESSOF

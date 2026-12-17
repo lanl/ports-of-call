@@ -11,11 +11,10 @@
 #include "ragged_offsets_core.hpp"
 
 #include <cstddef>
+#include <cstring>
 #include <memory>
-#include <new>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace ragged_std {
 
@@ -23,32 +22,75 @@ namespace detail {
 
 struct dummy_exec {};
 
-// Default- instead of value-initializes on resize, so resizing does not zero memory that the
-// builder overwrites anyway.
+// Minimal host vector. Allocates exactly what resize asks for (the builder sizes each buffer
+// once, so there is never spare capacity) and leaves new elements uninitialized, since the
+// builder overwrites them. std::vector with a default-initializing allocator would construct
+// element by element, which is slow in unoptimized builds.
 template <class U>
-struct default_init_allocator : std::allocator<U> {
-  template <class V>
-  struct rebind {
-    using other = default_init_allocator<V>;
-  };
+class host_buffer {
+  static_assert(std::is_trivially_copyable_v<U>,
+                "ragged_std: value and index types must be trivially copyable");
 
-  default_init_allocator() = default;
-  template <class V>
-  default_init_allocator(const default_init_allocator<V> &) noexcept {}
+ public:
+  using value_type = U;
 
-  template <class V>
-  void construct(V *p) noexcept(std::is_nothrow_default_constructible_v<V>) {
-    ::new (static_cast<void *>(p)) V;
+  // Value semantics like std::vector: copies are deep (and exactly sized), moves steal the
+  // allocation, and assignment is copy-and-swap.
+  host_buffer() = default;
+  host_buffer(const host_buffer &o) : n_(o.n_), cap_(o.n_) {
+    if (n_ > 0) {
+      p_ = std::allocator<U>{}.allocate(n_);
+      std::memcpy(p_, o.p_, n_ * sizeof(U));
+    }
   }
-  template <class V, class... Args>
-  void construct(V *p, Args &&...args) {
-    ::new (static_cast<void *>(p)) V(std::forward<Args>(args)...);
+  host_buffer(host_buffer &&o) noexcept
+      : p_(std::exchange(o.p_, nullptr)), n_(std::exchange(o.n_, 0)),
+        cap_(std::exchange(o.cap_, 0)) {}
+  host_buffer &operator=(host_buffer o) noexcept {
+    std::swap(p_, o.p_);
+    std::swap(n_, o.n_);
+    std::swap(cap_, o.cap_);
+    return *this;
+  }
+  ~host_buffer() {
+    if (p_) std::allocator<U>{}.deallocate(p_, cap_);
+  }
+
+  POC_ALWAYS_INLINE std::size_t size() const noexcept { return n_; }
+  POC_ALWAYS_INLINE U *data() noexcept { return p_; }
+  POC_ALWAYS_INLINE const U *data() const noexcept { return p_; }
+  POC_ALWAYS_INLINE U *begin() noexcept { return p_; }
+  POC_ALWAYS_INLINE U *end() noexcept { return p_ + n_; }
+  POC_ALWAYS_INLINE U &operator[](const std::size_t i) noexcept { return p_[i]; }
+  POC_ALWAYS_INLINE const U &operator[](const std::size_t i) const noexcept { return p_[i]; }
+
+  // Shrinking keeps the allocation (like std::vector); growing reallocates to exactly n.
+  POC_ALWAYS_INLINE void resize(const std::size_t n) {
+    if (n > cap_) reallocate(n);
+    n_ = n;
+  }
+
+ private:
+  U *p_ = nullptr;
+  std::size_t n_ = 0;
+  std::size_t cap_ = 0;
+
+  // Out of line so the inlined resize stays small; icpx otherwise inlines less of the build
+  // kernels.
+  POC_NOINLINE void reallocate(const std::size_t cap) {
+    U *q = std::allocator<U>{}.allocate(cap);
+    if (n_ > 0) std::memcpy(q, p_, n_ * sizeof(U));
+    if (p_) std::allocator<U>{}.deallocate(p_, cap_);
+    p_ = q;
+    cap_ = cap;
   }
 };
 
 struct backend_std {
+  static constexpr bool sequential = true;
+
   template <class U>
-  using vector = std::vector<U, default_init_allocator<U>>;
+  using vector = host_buffer<U>;
 
   template <class Vec>
   static auto raw_ptr(Vec &v) {

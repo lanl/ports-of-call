@@ -38,6 +38,10 @@ PORTABLE_INLINE_FUNCTION std::size_t n_b(std::size_t i, std::size_t j) { return 
 PORTABLE_INLINE_FUNCTION std::size_t n_c(std::size_t i, std::size_t j, std::size_t k) {
   return (i + j + k) % 3;
 }
+// Hashed mask keeping roughly pct% of indices, scattered so kept runs have gaps.
+PORTABLE_INLINE_FUNCTION bool keep(std::size_t i, unsigned pct) {
+  return ((std::uint64_t(i) * 0x9E3779B97F4A7C15ull) >> 32) % 100 < pct;
+}
 PORTABLE_INLINE_FUNCTION double val(std::size_t i, std::size_t j, std::size_t k = 0,
                                     std::size_t l = 0) {
   return 1.0e6 * double(i) + 1.0e4 * double(j) + 1.0e2 * double(k) + double(l);
@@ -150,6 +154,25 @@ TEST_CASE("ragged depth 1 concatenates rows", "[ragged]") {
         row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
     });
     REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected_rows(n_root));
+  }
+}
+
+TEST_CASE("ragged depth 1 matches a masked std::vector push_back loop", "[ragged]") {
+  // Large enough for many growth steps in single-pass backends.
+  constexpr std::size_t n_root = 100003;
+  for (const unsigned pct : {0u, 10u, 60u, 100u}) {
+    DYNAMIC_SECTION("keep " << pct << "%") {
+      std::vector<double> expected;
+      for (std::size_t i = 0; i < n_root; ++i)
+        if (keep(i, pct)) expected.push_back(val(i, 1));
+
+      auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        if (keep(i, pct)) row.push_back(ragged::only_fill(row, [&] { return val(i, 1); }));
+      });
+      REQUIRE(rag.n_root == n_root);
+      REQUIRE(rag.total_leaves == expected.size());
+      REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected);
+    }
   }
 }
 
@@ -355,5 +378,16 @@ TEST_CASE("ragged only_fill is skipped in count passes", "[ragged]") {
     }
   });
   REQUIRE(calls == rag.total_leaves);
+
+  // Depth 1 has its own count pass on sequential backends.
+  calls = 0;
+  auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] {
+      ++*pcalls;
+      return val(i, 1);
+    }));
+  });
+  REQUIRE(flat.total_leaves > 0);
+  REQUIRE(calls == flat.total_leaves);
 }
 #endif

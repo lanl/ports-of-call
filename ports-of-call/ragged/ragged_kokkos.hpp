@@ -26,7 +26,7 @@ template <class View, class I>
 struct ScanFunctor {
   View v;
   // Accumulate in size_t so the total is exact even if Index overflows.
-  KOKKOS_INLINE_FUNCTION void operator()(const I i, std::size_t &upd, const bool final) const {
+  KOKKOS_FORCEINLINE_FUNCTION void operator()(const I i, std::size_t &upd, const bool final) const {
     upd += v(i);
     if (final) v(i) = static_cast<typename View::value_type>(upd);
   }

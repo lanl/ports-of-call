@@ -16,6 +16,8 @@
 // once more to fill values, so it must be deterministic and must obey:
 //   * Make the same resize / emplace_back / push_back calls with the same sizes in every pass.
 //   * Sizes may only grow; shrinking a row with resize is not supported.
+//   * Fill a leaf row with push_back, or resize it before assigning through operator[].
+//     (Debug builds of the sequential depth-1 path reject indexing past a row's current size.)
 //   * Element values are only meaningful in the fill pass. Wrap expensive value computations
 //     in only_fill(row, f): f is not called in count passes.
 //   * Use a single handle per node: `auto child = row[j];` then work through `child`.
@@ -34,6 +36,8 @@
 //     static void for_each_index(std::size_t n, const F& f, Exec exec); // f(i), i in [0, n); may be async
 //     static std::size_t inclusive_scan(vector<Index>& v, Exec exec);   // in place; returns the
 //                                                                        // total; blocks the host
+//     static constexpr bool sequential = true;  // optional: roots run in order on the host;
+//                                               // lets DepthDims == 1 skip its offsets
 //   };
 
 #include <ports-of-call/portability.hpp>
@@ -63,20 +67,21 @@ struct span {
   pointer p = nullptr;
   size_type n = 0;
 
-  PORTABLE_INLINE_FUNCTION constexpr span() noexcept = default;
-  PORTABLE_INLINE_FUNCTION constexpr span(pointer ptr, size_type len) noexcept : p(ptr), n(len) {}
+  PORTABLE_FORCEINLINE_FUNCTION constexpr span() noexcept = default;
+  PORTABLE_FORCEINLINE_FUNCTION constexpr span(pointer ptr, size_type len) noexcept
+      : p(ptr), n(len) {}
 
-  PORTABLE_INLINE_FUNCTION constexpr pointer data() const noexcept { return p; }
-  PORTABLE_INLINE_FUNCTION constexpr size_type size() const noexcept { return n; }
-  PORTABLE_INLINE_FUNCTION constexpr size_type extent(const int d) const noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer data() const noexcept { return p; }
+  PORTABLE_FORCEINLINE_FUNCTION constexpr size_type size() const noexcept { return n; }
+  PORTABLE_FORCEINLINE_FUNCTION constexpr size_type extent(const int d) const noexcept {
     return (d == 0) ? n : 0u;
   }
 
-  PORTABLE_INLINE_FUNCTION constexpr reference operator[](size_type i) const noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr reference operator[](size_type i) const noexcept {
     return p[i];
   }
-  PORTABLE_INLINE_FUNCTION constexpr pointer begin() const noexcept { return p; }
-  PORTABLE_INLINE_FUNCTION constexpr pointer end() const noexcept { return p + n; }
+  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer begin() const noexcept { return p; }
+  PORTABLE_FORCEINLINE_FUNCTION constexpr pointer end() const noexcept { return p + n; }
 };
 
 // ============================================================
@@ -85,13 +90,13 @@ struct span {
 
 struct NoOpValue {
   template <class R>
-  PORTABLE_INLINE_FUNCTION constexpr operator R() const noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr operator R() const noexcept {
     return R{};
   }
 };
 
 template <class Row, class F>
-PORTABLE_INLINE_FUNCTION auto only_fill(const Row &, F &&f) {
+PORTABLE_FORCEINLINE_FUNCTION auto only_fill(const Row &, F &&f) {
   if constexpr (Row::is_fill_phase) {
     return f();
   } else {
@@ -102,7 +107,7 @@ PORTABLE_INLINE_FUNCTION auto only_fill(const Row &, F &&f) {
 // Count-pass stand-in for a leaf element: swallows assignments.
 struct NoOpElem {
   template <class U>
-  PORTABLE_INLINE_FUNCTION constexpr NoOpElem &operator=(const U &) noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION constexpr NoOpElem &operator=(const U &) noexcept {
     return *this;
   }
 };
@@ -127,31 +132,31 @@ struct NodeView {
   E *values;
   Index b, e;
 
-  PORTABLE_INLINE_FUNCTION NodeView(const offsets_table<Index, Depth> &o, E *v, Index node)
+  PORTABLE_FORCEINLINE_FUNCTION NodeView(const offsets_table<Index, Depth> &o, E *v, Index node)
       : off(o), values(v), b(o.p[Cur][node]), e(o.p[Cur][node + 1]) {}
 
-  PORTABLE_INLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
-  PORTABLE_INLINE_FUNCTION std::size_t extent(const int d) const noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
     return (d == 0) ? size() : 0u;
   }
 
-  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+  PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
   {
     return NodeView<E, Depth, Cur + 1, Index>(off, values, static_cast<Index>(b + j));
   }
-  PORTABLE_INLINE_FUNCTION E &operator[](const std::size_t j) const
+  PORTABLE_FORCEINLINE_FUNCTION E &operator[](const std::size_t j) const
     requires(is_leaf)
   {
     return values[b + j];
   }
 
-  PORTABLE_INLINE_FUNCTION E *data() const
+  PORTABLE_FORCEINLINE_FUNCTION E *data() const
     requires(is_leaf)
   {
     return values + b;
   }
-  PORTABLE_INLINE_FUNCTION span<E> leaf_span() const
+  PORTABLE_FORCEINLINE_FUNCTION span<E> leaf_span() const
     requires(is_leaf)
   {
     return span<E>(data(), size());
@@ -164,11 +169,11 @@ struct RootView {
   E *values = nullptr;
   std::size_t n_root = 0;
 
-  PORTABLE_INLINE_FUNCTION std::size_t size() const noexcept { return n_root; }
-  PORTABLE_INLINE_FUNCTION std::size_t extent(const int d) const noexcept {
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return n_root; }
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
     return (d == 0) ? n_root : 0u;
   }
-  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t i) const {
+  PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t i) const {
     return NodeView<E, Depth, 1, Index>(off, values, static_cast<Index>(i));
   }
 };
@@ -198,48 +203,48 @@ struct CountRow {
   Index id;         // Cur < Target: first child; Cur == Target: this node
   Index cursor = 0; // append position (Cur == Target == 1: the count itself)
 
-  PORTABLE_INLINE_FUNCTION CountRow(const offsets_table<Index, Depth> &o, Index *c, Index node)
+  PORTABLE_FORCEINLINE_FUNCTION CountRow(const offsets_table<Index, Depth> &o, Index *c, Index node)
       : off(o), counts(c), id(node) {
     if constexpr (Cur < Target) id = o.p[Cur][node];
   }
   CountRow(const CountRow &) = delete;
   CountRow &operator=(const CountRow &) = delete;
 
-  PORTABLE_INLINE_FUNCTION void resize(const std::size_t n) {
+  PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t n) {
     cursor = static_cast<Index>(n);
     if constexpr (counts_in_memory) counts[id] = cursor;
   }
 
-  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+  PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
   {
     return child(static_cast<Index>(j));
   }
-  PORTABLE_INLINE_FUNCTION NoOpElem operator[](std::size_t) const
+  PORTABLE_FORCEINLINE_FUNCTION NoOpElem operator[](std::size_t) const
     requires(is_leaf)
   {
     return {};
   }
 
-  PORTABLE_INLINE_FUNCTION auto emplace_back()
+  PORTABLE_FORCEINLINE_FUNCTION auto emplace_back()
     requires(!is_leaf)
   {
     const Index j = cursor;
     grow();
     return child(j);
   }
-  PORTABLE_INLINE_FUNCTION void push_back(const T &)
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(const T &)
     requires(is_leaf)
   {
     grow();
   }
 
  private:
-  PORTABLE_INLINE_FUNCTION void grow() {
+  PORTABLE_FORCEINLINE_FUNCTION void grow() {
     ++cursor;
     if constexpr (counts_in_memory) ++counts[id];
   }
-  PORTABLE_INLINE_FUNCTION auto child(const Index j) const {
+  PORTABLE_FORCEINLINE_FUNCTION auto child(const Index j) const {
     using child_t = CountRow<T, Depth, Target, Cur + 1, Index>;
     if constexpr (Cur < Target) {
       return child_t(off, counts, static_cast<Index>(id + j));
@@ -261,42 +266,120 @@ struct FillRow : NodeView<T, Depth, Cur, Index> {
 
   Index cursor = 0;
 
-  PORTABLE_INLINE_FUNCTION FillRow(const offsets_table<Index, Depth> &o, T *v, Index node)
+  PORTABLE_FORCEINLINE_FUNCTION FillRow(const offsets_table<Index, Depth> &o, T *v, Index node)
       : base_t(o, v, node) {}
   FillRow(const FillRow &) = delete;
   FillRow &operator=(const FillRow &) = delete;
 
-  PORTABLE_INLINE_FUNCTION void resize(const std::size_t n) {
+  PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t n) {
     PORTABLE_REQUIRE(n <= this->size(), "ragged::build_nd: fill pass resize exceeds counted size");
     cursor = static_cast<Index>(n);
   }
 
-  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+  PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
   {
     PORTABLE_REQUIRE(j < this->size(), "ragged::build_nd: row index out of range");
     return FillRow<T, Depth, Cur + 1, Index>(this->off, this->values,
                                              static_cast<Index>(this->b + j));
   }
-  PORTABLE_INLINE_FUNCTION T &operator[](const std::size_t j) const
+  PORTABLE_FORCEINLINE_FUNCTION T &operator[](const std::size_t j) const
     requires(is_leaf)
   {
     PORTABLE_REQUIRE(j < this->size(), "ragged::build_nd: row index out of range");
     return this->values[this->b + j];
   }
 
-  PORTABLE_INLINE_FUNCTION auto emplace_back()
+  PORTABLE_FORCEINLINE_FUNCTION auto emplace_back()
     requires(!is_leaf)
   {
     PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: emplace_back exceeds counted size");
     return FillRow<T, Depth, Cur + 1, Index>(this->off, this->values,
                                              static_cast<Index>(this->b + cursor++));
   }
-  PORTABLE_INLINE_FUNCTION void push_back(const T &v)
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(const T &v)
     requires(is_leaf)
   {
     PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: push_back exceeds counted size");
     this->values[this->b + cursor++] = v;
+  }
+};
+
+// ============================================================
+// Depth-1 count / fill proxies (sequential backends only)
+// ============================================================
+//
+// Roots run in order on the host, so both passes advance one running position: the count
+// pass only needs the total, and the fill pass writes rows back to back. No offsets are
+// allocated, so the memory high-water mark is exactly the values. Host-only, hence
+// POC_ALWAYS_INLINE.
+//
+// Design tradeoff: a single pass appending into a growing buffer would evaluate the body only
+// once, but geometric growth leaves up to 2x spare capacity and briefly holds the old and new
+// buffers together during each regrowth. Counting first makes the allocation exact at the
+// cost of a second body evaluation per root. That cost matters most when few values are kept
+// (the body is then mostly mask evaluation, so the build approaches 2x a push_back loop); when
+// most values are kept, skipping the regrowth copies makes this faster than push_back.
+//
+// Both rows hold the shared position by reference and record their own start b, so each
+// row's size is pos - b. The resize / push_back semantics match CountRow / FillRow: resize(n)
+// sets the row's size to n, and push_back appends after the current size.
+
+// True when Backend runs roots in order on the host (opt-in via `sequential = true`).
+
+template <class Backend>
+inline constexpr bool is_sequential_v = requires { requires Backend::sequential; };
+
+// Count pass: tracks sizes only. Values are discarded (operator[] returns a sink and
+// only_fill skips its lambda), so this pass never touches the values buffer.
+template <class T>
+struct SeqCountRow {
+  static constexpr bool is_fill_phase = false;
+  static constexpr bool is_leaf = true;
+
+  std::size_t &pos; // values counted so far, shared by all rows
+  std::size_t b;    // this row's first value
+
+  POC_ALWAYS_INLINE explicit SeqCountRow(std::size_t &p) : pos(p), b(p) {}
+  SeqCountRow(const SeqCountRow &) = delete;
+  SeqCountRow &operator=(const SeqCountRow &) = delete;
+
+  POC_ALWAYS_INLINE void resize(const std::size_t n) { pos = b + n; }
+  POC_ALWAYS_INLINE NoOpElem operator[](std::size_t) const { return {}; }
+  POC_ALWAYS_INLINE void push_back(const T &) { ++pos; }
+};
+
+// Fill pass: writes into the exactly-sized values buffer. The debug checks catch bodies whose
+// fill pass would write past the counted total; per-row consistency with the count pass is
+// not checked (no per-row counts are kept), but build_nd_impl checks the total at the end.
+template <class T>
+struct SeqFillRow {
+  static constexpr bool is_fill_phase = true;
+  static constexpr bool is_leaf = true;
+
+  T *values;
+  std::size_t &pos;  // end of the values written so far, shared by all rows
+  std::size_t b;     // this row's first value
+  std::size_t total; // counted number of values, for debug checks
+
+  POC_ALWAYS_INLINE SeqFillRow(T *v, std::size_t &p, const std::size_t t)
+      : values(v), pos(p), b(p), total(t) {}
+  SeqFillRow(const SeqFillRow &) = delete;
+  SeqFillRow &operator=(const SeqFillRow &) = delete;
+
+  POC_ALWAYS_INLINE void resize(const std::size_t n) {
+    PORTABLE_REQUIRE(b + n >= pos, "ragged::build_nd: resize may not shrink a row");
+    PORTABLE_REQUIRE(b + n <= total, "ragged::build_nd: fill pass resize exceeds counted size");
+    pos = b + n;
+  }
+  // Bounded by the row's current size, so a row must be resized before it is indexed.
+  POC_ALWAYS_INLINE T &operator[](const std::size_t j) const {
+    PORTABLE_REQUIRE(b + j < pos, "ragged::build_nd: row index out of range");
+    return values[b + j];
+  }
+  POC_ALWAYS_INLINE void push_back(const T &v) {
+    PORTABLE_REQUIRE(pos < total, "ragged::build_nd: push_back exceeds counted size");
+    values[pos++] = v;
   }
 };
 
@@ -422,7 +505,40 @@ ContiguousRaggedOffsets<Backend, T, DepthDims, Index>
 build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
   using out_t = ContiguousRaggedOffsets<Backend, T, DepthDims, Index>;
 
-  if constexpr (DepthDims == 1) {
+  if constexpr (DepthDims == 1 && is_sequential_v<Backend>) {
+    using count_row_t = SeqCountRow<T>;
+    using fill_row_t = SeqFillRow<T>;
+    static_assert(std::is_invocable_v<const Body &, std::size_t, fill_row_t &>,
+                  "ragged::build_nd: body must be invocable as body(size_t, row).");
+    // Exact-allocation path; see "Depth-1 count / fill proxies" for the tradeoff.
+    out_t out;
+    out.n_root = n_root;
+    // Same Index requirements as the offsets path, so all backends accept the same builds.
+    require_fits<Index>(n_root);
+
+    // 1. Count: every row adds its size to the running total; nothing is allocated.
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < n_root; ++i) {
+      count_row_t row(total);
+      body(i, row);
+    }
+    require_fits<Index>(total);
+
+    // 2. Allocate once, exactly: this buffer is the only allocation of the build.
+    out.values.resize(total);
+
+    // 3. Fill: rows are written back to back in root order, as counted.
+    std::size_t pos = 0;
+    T *v = Backend::raw_ptr(out.values);
+    for (std::size_t i = 0; i < n_root; ++i) {
+      fill_row_t row(v, pos, total);
+      body(i, row);
+    }
+    // A shortfall means the body is not deterministic; the unwritten tail would be garbage.
+    PORTABLE_REQUIRE(pos == total, "ragged::build_nd: fill pass wrote fewer values than counted");
+    out.total_leaves = total;
+    return out;
+  } else if constexpr (DepthDims == 1) {
     // Same rows as depth 2; the offsets are released on return.
     auto rows = build_nd_impl<Backend, T, 2, Index>(n_root, body, exec);
     out_t out;
