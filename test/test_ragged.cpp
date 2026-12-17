@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #ifndef CATCH_CONFIG_FAST_COMPILE
@@ -360,6 +361,62 @@ TEST_CASE("ragged destroy releases storage", "[ragged]") {
   REQUIRE(rag.total_leaves == 0);
   REQUIRE(rag.values.size() == 0);
   REQUIRE(rag.offsets[1].size() == 0);
+}
+
+template <class R>
+concept has_offsets_ptr = requires(R &r) { r.offsets_ptr(1); };
+
+TEST_CASE("ragged values_ptr / offsets_ptr expose the allocations", "[ragged]") {
+  constexpr std::size_t n_root = 23;
+  SECTION("depth 3") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        child.resize(n_b(i, j));
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+      }
+    });
+    const auto &crag = rag;
+    static_assert(std::is_same_v<decltype(rag.values_ptr()), double *>);
+    static_assert(std::is_same_v<decltype(crag.values_ptr()), const double *>);
+    static_assert(std::is_same_v<decltype(rag.offsets_ptr(1)), std::size_t *>);
+    static_assert(std::is_same_v<decltype(crag.offsets_ptr(1)), const std::size_t *>);
+
+    // Same allocations that root() views.
+    const auto root = crag.root();
+    REQUIRE(rag.values_ptr() == root.values);
+    REQUIRE(crag.values_ptr() == root.values);
+    for (int d = 1; d < 3; ++d) {
+      REQUIRE(rag.offsets_ptr(d) == root.off.p[d]);
+      REQUIRE(crag.offsets_ptr(d) == root.off.p[d]);
+    }
+
+    // Contents read through the pointers.
+    const auto off1 = to_host(crag.offsets_ptr(1), rag.offsets[1].size());
+    const auto off2 = to_host(crag.offsets_ptr(2), rag.offsets[2].size());
+    REQUIRE(off1.size() == n_root + 1);
+    REQUIRE(off2.size() == std::size_t(off1.back()) + 1);
+    REQUIRE(std::size_t(off2.back()) == rag.total_leaves);
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          expected.push_back(val(i, j, k));
+    REQUIRE(to_host(crag.values_ptr(), rag.total_leaves) == expected);
+  }
+  SECTION("depth 1 has values_ptr only") {
+    auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      if (keep(i, 60)) row.push_back(ragged::only_fill(row, [&] { return val(i, 1); }));
+    });
+    static_assert(!has_offsets_ptr<decltype(flat)>);
+    REQUIRE(flat.values_ptr() == flat.root().data());
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      if (keep(i, 60)) expected.push_back(val(i, 1));
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected);
+  }
 }
 
 #ifdef PORTABILITY_STRATEGY_NONE

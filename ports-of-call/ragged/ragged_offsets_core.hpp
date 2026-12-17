@@ -456,6 +456,25 @@ struct ContiguousRaggedOffsets {
   auto root() { return make_root<T>(*this); }
   auto root() const { return make_root<const T>(*this); }
 
+  // Raw pointers to the owned allocations, the same on every backend (device memory on GPU
+  // backends). Non-owning: valid until this container is destroyed or reassigned.
+  // values_ptr() has total_leaves elements; offsets_ptr(d), d in [1, DepthDims), has
+  // offsets[d].size() elements.
+  T *values_ptr() { return Backend::raw_ptr(values); }
+  const T *values_ptr() const { return Backend::raw_ptr(values); }
+  Index *offsets_ptr(const int d)
+    requires(DepthDims >= 2)
+  {
+    PORTABLE_REQUIRE(1 <= d && d < DepthDims, "ragged: offsets level out of range");
+    return Backend::raw_ptr(offsets[d]);
+  }
+  const Index *offsets_ptr(const int d) const
+    requires(DepthDims >= 2)
+  {
+    PORTABLE_REQUIRE(1 <= d && d < DepthDims, "ragged: offsets level out of range");
+    return Backend::raw_ptr(offsets[d]);
+  }
+
   void destroy() { *this = ContiguousRaggedOffsets{}; }
 
  private:
