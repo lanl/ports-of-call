@@ -11,7 +11,6 @@
 #include "ragged_offsets_core.hpp"
 
 #include <cstddef>
-#include <cstring>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -24,7 +23,8 @@ struct dummy_exec {};
 
 // Minimal host vector. The builder sizes each buffer exactly once, so resize allocates exactly
 // n elements, discards the old contents, and leaves the new ones uninitialized. std::vector
-// would construct element by element, which is slow in unoptimized builds. Copies are deep.
+// would construct element by element, which is slow in unoptimized builds. Copies share the
+// allocation, like Kokkos::View: it is freed when the last copy is destroyed.
 template <class U>
 class host_buffer {
   static_assert(std::is_trivially_copyable_v<U>,
@@ -34,12 +34,10 @@ class host_buffer {
   using value_type = U;
 
   host_buffer() = default;
-  host_buffer(const host_buffer &o) {
-    resize(o.n_);
-    if (n_ > 0) std::memcpy(p_.get(), o.p_.get(), n_ * sizeof(U));
-  }
+  host_buffer(const host_buffer &) = default;
+  host_buffer &operator=(const host_buffer &) = default;
+  // Moved-from buffers are empty rather than keeping a size with no data.
   host_buffer(host_buffer &&o) noexcept : p_(std::move(o.p_)), n_(std::exchange(o.n_, 0)) {}
-  host_buffer &operator=(const host_buffer &o) { return *this = host_buffer(o); }
   host_buffer &operator=(host_buffer &&o) noexcept {
     p_ = std::move(o.p_);
     n_ = std::exchange(o.n_, 0);
@@ -49,16 +47,14 @@ class host_buffer {
   POC_ALWAYS_INLINE std::size_t size() const noexcept { return n_; }
   POC_ALWAYS_INLINE U *data() noexcept { return p_.get(); }
   POC_ALWAYS_INLINE const U *data() const noexcept { return p_.get(); }
-  POC_ALWAYS_INLINE U *begin() noexcept { return data(); }
-  POC_ALWAYS_INLINE U *end() noexcept { return data() + n_; }
 
   void resize(const std::size_t n) {
-    p_ = (n > 0) ? std::make_unique_for_overwrite<U[]>(n) : nullptr;
+    p_ = (n > 0) ? std::make_shared_for_overwrite<U[]>(n) : nullptr;
     n_ = n;
   }
 
  private:
-  std::unique_ptr<U[]> p_;
+  std::shared_ptr<U[]> p_;
   std::size_t n_ = 0;
 };
 
@@ -81,9 +77,10 @@ struct backend_std {
   template <class Vec, class Exec>
   static std::size_t inclusive_scan(Vec &v, const Exec &) {
     std::size_t sum = 0;
-    for (auto &x : v) {
-      sum += x;
-      x = static_cast<typename Vec::value_type>(sum);
+    auto *p = v.data();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      sum += p[i];
+      p[i] = static_cast<typename Vec::value_type>(sum);
     }
     return sum;
   }
