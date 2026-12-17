@@ -1,575 +1,359 @@
-// ragged_test.cpp
-//
-// Assert-based tests for the implementations:
-//
-//   * ragged.hpp (selector)
-//   * ragged_offsets_core.hpp (core)
-//   * ragged_{std|thrust|kokkos}.hpp (backends)
-//
-// These tests are intended to be compiled and run once per backend selection:
-//
-//   STL backend (default):
-//     g++ -std=c++20 -O2 ragged_test.cpp -o ragged_test
-//
-//   Thrust backend:
-//     nvcc -std=c++20 -O2 ragged_test.cpp -o ragged_test -DRAGGED_USE_THRUST
-//     # add -DRAGGED_THRUST_USE_HOST for host_vector backend
-//
-//   Kokkos backend:
-//     g++ -std=c++20 -O2 ragged_test.cpp -o ragged_test -DRAGGED_USE_KOKKOS <kokkos flags>
-//
-// Constraints:
-//   * All asserts are host-side.
-//   * For device backends, we validate root-view indexing inside device kernels by writing flags,
-//     then copy flags back to host and assert.
-//
-#include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <iostream>
-#include <type_traits>
-#include <vector>
+// © (or copyright) 2019-2026. Triad National Security, LLC. All rights
+// reserved.  This program was produced under U.S. Government contract
+// 89233218CNA000001 for Los Alamos National Laboratory (LANL), which is
+// operated by Triad National Security, LLC for the U.S.  Department of
+// Energy/National Nuclear Security Administration. All rights in the
+// program are reserved by Triad National Security, LLC, and the
+// U.S. Department of Energy/National Nuclear Security
+// Administration. The Government is granted for itself and others acting
+// on its behalf a nonexclusive, paid-up, irrevocable worldwide license
+// in this material to reproduce, prepare derivative works, distribute
+// copies to the public, perform publicly and display publicly, and to
+// permit others to do so.
 
+// This file was generated in part with generative AI
+
+// Tests for ports-of-call/ragged.hpp against whichever backend the portability strategy
+// selects. Host checks copy offsets/values back; device checks walk root() in a kernel.
+
+#include <ports-of-call/portability.hpp>
 #include <ports-of-call/ragged.hpp>
 
-#if defined(PORTABILITY_STRATEGY_KOKKOS)
-  #include <Kokkos_Core.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#ifndef CATCH_CONFIG_FAST_COMPILE
+#define CATCH_CONFIG_FAST_COMPILE
+#include <catch2/catch_test_macros.hpp>
 #endif
 
-#if defined(PORTABILITY_STRATEGY_CUDA)
-  #include <thrust/device_vector.h>
-  #include <thrust/host_vector.h>
-  #include <thrust/device_ptr.h>
-  #include <thrust/for_each.h>
-  #include <thrust/copy.h>
-  #include <thrust/iterator/counting_iterator.h>
-#endif
+namespace ragged = PortsOfCall::ragged;
 
-namespace test_detail {
+namespace {
 
-template <class Ragged>
-auto values_to_host(const Ragged& r) {
-  using T = typename std::remove_reference_t<Ragged>::value_type;
-  std::vector<T> host;
-
-#if defined(RAGGED_USE_KOKKOS)
-  {
-    auto v_d = r.values.v;
-    auto v_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v_d);
-    host.resize(v_h.extent(0));
-    for (std::size_t i = 0; i < host.size(); ++i) host[i] = v_h(i);
-  }
-#elif defined(RAGGED_USE_THRUST)
-  {
-    thrust::host_vector<T> h = r.values;
-    host.assign(h.begin(), h.end());
-  }
-#else
-  {
-    host = r.values;
-  }
-#endif
-  return host;
+// Shapes include empty rows and empty subtrees.
+PORTABLE_INLINE_FUNCTION std::size_t n_a(std::size_t i) { return (i * 7) % 5; }
+PORTABLE_INLINE_FUNCTION std::size_t n_b(std::size_t i, std::size_t j) { return (i + 2 * j) % 4; }
+PORTABLE_INLINE_FUNCTION std::size_t n_c(std::size_t i, std::size_t j, std::size_t k) {
+  return (i + j + k) % 3;
+}
+PORTABLE_INLINE_FUNCTION double val(std::size_t i, std::size_t j, std::size_t k = 0,
+                                    std::size_t l = 0) {
+  return 1.0e6 * double(i) + 1.0e4 * double(j) + 1.0e2 * double(k) + double(l);
 }
 
-template <class Ragged>
-auto offsets_to_host(const Ragged& r, int level) {
-  using Index = typename std::remove_reference_t<Ragged>::index_type;
-  std::vector<Index> host;
-
-#if defined(RAGGED_USE_KOKKOS)
-  {
-    auto off_d = r.offsets[level].v;
-    auto off_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), off_d);
-    host.resize(off_h.extent(0));
-    for (std::size_t i = 0; i < host.size(); ++i) host[i] = off_h(i);
-  }
-#elif defined(RAGGED_USE_THRUST)
-  {
-    thrust::host_vector<Index> h = r.offsets[level];
-    host.assign(h.begin(), h.end());
-  }
-#else
-  {
-    const auto& off = r.offsets[level];
-    host.assign(off.begin(), off.end());
-  }
-#endif
-  return host;
+template <class U>
+std::vector<U> to_host(const U *p, std::size_t n) {
+  std::vector<U> h(n);
+  if (n > 0) portableCopyToHost(h.data(), p, n * sizeof(U));
+  return h;
 }
 
-template <class Index>
-void assert_monotone_offsets(const std::vector<Index>& off) {
-  assert(!off.empty());
-  assert(off.front() == Index{0});
-  for (std::size_t i = 1; i < off.size(); ++i) assert(off[i] >= off[i - 1]);
+template <class Rag>
+auto offsets_host(const Rag &r, int level) {
+  return to_host(r.root().off.p[level], r.offsets[level].size());
 }
 
-#if defined(RAGGED_USE_KOKKOS)
+// Expected leaf values of a depth-2 build, concatenated in root order.
+std::vector<double> expected_rows(std::size_t n_root) {
+  std::vector<double> e;
+  for (std::size_t i = 0; i < n_root; ++i)
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      e.push_back(val(i, j));
+  return e;
+}
 
-template <class RootView>
-void kokkos_check_depth2_root_view(const RootView& root, std::size_t n_root, double baseA, double baseB,
-                                   Kokkos::DefaultExecutionSpace exec) {
-  Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space> flags("flags", n_root);
+template <class Rag>
+void check_depth2(const Rag &rag, std::size_t n_root) {
+  const auto off = offsets_host(rag, 1);
+  const auto vals = to_host(rag.root().values, rag.total_leaves);
+  REQUIRE(off.size() == n_root + 1);
+  REQUIRE(off[0] == 0);
+  for (std::size_t i = 0; i < n_root; ++i)
+    REQUIRE(std::size_t(off[i + 1] - off[i]) == n_a(i));
+  REQUIRE(vals == expected_rows(n_root));
 
-  const std::size_t imax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
-  const int n_int = static_cast<int>(n_root <= imax ? n_root : imax);
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth2 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto row = root[i];
+        if (row.size() != n_a(i) || row.extent(0) != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < row.size(); ++j)
+          if (row[j] != val(i, j) || row.data()[j] != val(i, j) || row.leaf_span()[j] != val(i, j))
+            ++fail;
+      },
+      nfail);
+  REQUIRE(nfail == 0);
+}
 
-  Kokkos::parallel_for(
-    "ragged_check_depth2",
-    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, n_int),
-    PORTABLE_LAMBDA(const int ii) {
-      const std::size_t i = static_cast<std::size_t>(ii);
-      int ok = 1;
-      auto leaf = root[i];
-      if (leaf.extent(0) != i + 2) ok = 0;
-      for (std::size_t j = 0; j < i + 2 && ok; ++j) {
-        const double expected = baseA + baseB * double(i) + double(j);
-        if (double(leaf[j]) != expected) ok = 0;
-      }
-      flags(ii) = ok;
+template <class Rag>
+void check_depth3(const Rag &rag, std::size_t n_root) {
+  const auto off1 = offsets_host(rag, 1);
+  const auto off2 = offsets_host(rag, 2);
+  const auto vals = to_host(rag.root().values, rag.total_leaves);
+  REQUIRE(off1.size() == n_root + 1);
+  REQUIRE(off2.size() == std::size_t(off1.back()) + 1);
+  REQUIRE(std::size_t(off2.back()) == vals.size());
+  for (std::size_t i = 0; i < n_root; ++i) {
+    REQUIRE(std::size_t(off1[i + 1] - off1[i]) == n_a(i));
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      const std::size_t node = off1[i] + j;
+      REQUIRE(std::size_t(off2[node + 1] - off2[node]) == n_b(i, j));
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        REQUIRE(vals[off2[node] + k] == val(i, j, k));
     }
-  );
-  exec.fence();
+  }
 
-  auto flags_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), flags);
-  for (int i = 0; i < n_int; ++i) assert(flags_h(i) == 1);
-}
-
-template <class RootView>
-void kokkos_check_depth3_root_view(const RootView& root, std::size_t n_root, double ai, double aj,
-                                   Kokkos::DefaultExecutionSpace exec) {
-  Kokkos::View<int*, Kokkos::DefaultExecutionSpace::memory_space> flags("flags", n_root);
-
-  const std::size_t imax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
-  const int n_int = static_cast<int>(n_root <= imax ? n_root : imax);
-
-  Kokkos::parallel_for(
-    "ragged_check_depth3",
-    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, n_int),
-    PORTABLE_LAMBDA(const int ii) {
-      const std::size_t i = static_cast<std::size_t>(ii);
-      int ok = 1;
-      auto lvl2 = root[i];
-      if (lvl2.extent(0) != i + 1) ok = 0;
-      for (std::size_t j = 0; j < i + 1 && ok; ++j) {
-        auto leaf = lvl2[j];
-        if (leaf.extent(0) != j + 1) ok = 0;
-        for (std::size_t k = 0; k < j + 1 && ok; ++k) {
-          const double expected = ai * double(i) + aj * double(j) + double(k);
-          if (double(leaf[k]) != expected) ok = 0;
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth3 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto row = root[i];
+        if (row.size() != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < row.size(); ++j) {
+          auto leaf = row[j];
+          if (leaf.size() != n_b(i, j)) ++fail;
+          for (std::size_t k = 0; k < leaf.size(); ++k)
+            if (leaf[k] != val(i, j, k)) ++fail;
         }
-      }
-      flags(ii) = ok;
-    }
-  );
-  exec.fence();
-
-  auto flags_h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), flags);
-  for (int i = 0; i < n_int; ++i) assert(flags_h(i) == 1);
+      },
+      nfail);
+  REQUIRE(nfail == 0);
 }
 
-#endif // RAGGED_USE_KOKKOS
+} // namespace
 
-#if defined(RAGGED_USE_THRUST) && !defined(RAGGED_THRUST_USE_HOST)
-
-template <class RootView>
-void thrust_check_depth2_root_view(const RootView& root, std::size_t n_root, double baseA, double baseB) {
-  thrust::device_vector<int> flags(n_root);
-  int* flags_p = thrust::raw_pointer_cast(flags.data());
-
-  auto begin = thrust::make_counting_iterator<std::size_t>(0);
-  auto end   = begin + static_cast<std::ptrdiff_t>(n_root);
-
-  thrust::for_each(
-    thrust::device,
-    begin, end,
-    PORTABLE_LAMBDA(const std::size_t i) {
-      int ok = 1;
-      auto leaf = root[i];
-      if (leaf.extent(0) != i + 2) ok = 0;
-      for (std::size_t j = 0; j < i + 2 && ok; ++j) {
-        const double expected = baseA + baseB * double(i) + double(j);
-        if (double(leaf[j]) != expected) ok = 0;
-      }
-      flags_p[i] = ok;
-    }
-  );
-
-  thrust::host_vector<int> flags_h = flags;
-  for (std::size_t i = 0; i < n_root; ++i) assert(flags_h[i] == 1);
-}
-
-template <class RootView>
-void thrust_check_depth3_root_view(const RootView& root, std::size_t n_root, double ai, double aj) {
-  thrust::device_vector<int> flags(n_root);
-  int* flags_p = thrust::raw_pointer_cast(flags.data());
-
-  auto begin = thrust::make_counting_iterator<std::size_t>(0);
-  auto end   = begin + static_cast<std::ptrdiff_t>(n_root);
-
-  thrust::for_each(
-    thrust::device,
-    begin, end,
-    PORTABLE_LAMBDA(const std::size_t i) {
-      int ok = 1;
-      auto lvl2 = root[i];
-      if (lvl2.extent(0) != i + 1) ok = 0;
-      for (std::size_t j = 0; j < i + 1 && ok; ++j) {
-        auto leaf = lvl2[j];
-        if (leaf.extent(0) != j + 1) ok = 0;
-        for (std::size_t k = 0; k < j + 1 && ok; ++k) {
-          const double expected = ai * double(i) + aj * double(j) + double(k);
-          if (double(leaf[k]) != expected) ok = 0;
-        }
-      }
-      flags_p[i] = ok;
-    }
-  );
-
-  thrust::host_vector<int> flags_h = flags;
-  for (std::size_t i = 0; i < n_root; ++i) assert(flags_h[i] == 1);
-}
-
-#endif // RAGGED_USE_THRUST && !RAGGED_THRUST_USE_HOST
-
-} // namespace test_detail
-
-// ---------------- Tests ----------------
-
-template <class T>
-void test_depth1_flat_onlyfill(std::size_t n_root) {
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::DefaultExecutionSpace exec;
-  auto rag = PortsOfCall::ragged::build_nd<T, 1>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n = i + 2;
-      row.resize(n);
-      for (std::size_t j = 0; j < n; ++j) {
-        const T v = PortsOfCall::ragged::only_fill(row, [&] { return T(5000) + T(10) * T(i) + T(j); });
-        row[j] = v;
-      }
-    },
-    exec
-  );
-#else
-  auto rag = PortsOfCall::ragged::build_nd<T, 1>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n = i + 2;
-      row.resize(n);
-      for (std::size_t j = 0; j < n; ++j) {
-        const T v = PortsOfCall::ragged::only_fill(row, [&] { return T(5000) + T(10) * T(i) + T(j); });
-        row[j] = v;
-      }
-    }
-  );
-#endif
-
-  auto vals = test_detail::values_to_host(rag);
-
-  std::size_t expected_total = 0;
-  for (std::size_t i = 0; i < n_root; ++i) expected_total += (i + 2);
-
-  assert(rag.total_leaves == expected_total);
-  assert(vals.size() == expected_total);
-  assert(std::size_t(rag.root.extent(0)) == expected_total);
-
-  std::size_t cursor = 0;
-  for (std::size_t i = 0; i < n_root; ++i) {
-    for (std::size_t j = 0; j < i + 2; ++j) {
-      const T expected = T(5000) + T(10) * T(i) + T(j);
-      assert(vals[cursor + j] == expected);
-    }
-    cursor += (i + 2);
+TEST_CASE("ragged depth 1 concatenates rows", "[ragged]") {
+  constexpr std::size_t n_root = 37;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+    });
+    REQUIRE(rag.n_root == n_root);
+    REQUIRE(rag.total_leaves == expected_rows(n_root).size());
+    REQUIRE(rag.root().size() == rag.total_leaves);
+    REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected_rows(n_root));
+    for (const auto &o : rag.offsets)
+      REQUIRE(o.size() == 0);
   }
-
-  rag.destroy();
-  assert(rag.n_root == 0);
-  assert(rag.total_leaves == 0);
-#if defined(RAGGED_USE_KOKKOS)
-  assert(rag.values.size() == 0);
-#else
-  assert(rag.values.size() == 0);
-#endif
+  SECTION("push_back") {
+    auto rag = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    REQUIRE(to_host(rag.root().data(), rag.total_leaves) == expected_rows(n_root));
+  }
 }
 
-template <class T>
-void test_depth2_resize_onlyfill(std::size_t n_root) {
-  constexpr double baseA = 1000.0;
-  constexpr double baseB = 10.0;
-
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::DefaultExecutionSpace exec;
-  auto rag = PortsOfCall::ragged::build_nd<T, 2>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n = i + 2;
-      row.resize(n);
-      for (std::size_t j = 0; j < n; ++j) {
-        const T v = PortsOfCall::ragged::only_fill(row, [&] { return T(baseA) + T(baseB) * T(i) + T(j); });
-        row[j] = v;
-      }
-    },
-    exec
-  );
-#else
-  auto rag = PortsOfCall::ragged::build_nd<T, 2>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n = i + 2;
-      row.resize(n);
-      for (std::size_t j = 0; j < n; ++j) {
-        const T v = PortsOfCall::ragged::only_fill(row, [&] { return T(baseA) + T(baseB) * T(i) + T(j); });
-        row[j] = v;
-      }
-    }
-  );
-#endif
-
-  // Host validation via offsets + values
-  auto off1 = test_detail::offsets_to_host(rag, 1);
-  auto vals = test_detail::values_to_host(rag);
-  test_detail::assert_monotone_offsets(off1);
-  assert(std::size_t(off1.back()) == vals.size());
-  assert(rag.total_leaves == vals.size());
-
-  std::size_t expected_total = 0;
-  for (std::size_t i = 0; i < n_root; ++i) expected_total += (i + 2);
-  assert(vals.size() == expected_total);
-
-  for (std::size_t i = 0; i < n_root; ++i) {
-    const std::size_t b = static_cast<std::size_t>(off1[i]);
-    const std::size_t e = static_cast<std::size_t>(off1[i + 1]);
-    assert(e - b == i + 2);
-    for (std::size_t j = 0; j < i + 2; ++j) {
-      const T expected = T(baseA) + T(baseB) * T(i) + T(j);
-      assert(vals[b + j] == expected);
-    }
+TEST_CASE("ragged depth 2", "[ragged]") {
+  constexpr std::size_t n_root = 41;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+    });
+    check_depth2(rag, n_root);
   }
-
-  // Root-view API validation (device-safe on device backends)
-#if defined(RAGGED_USE_KOKKOS)
-  test_detail::kokkos_check_depth2_root_view(rag.root, n_root, baseA, baseB, exec);
-#elif defined(RAGGED_USE_THRUST) && !defined(RAGGED_THRUST_USE_HOST)
-  test_detail::thrust_check_depth2_root_view(rag.root, n_root, baseA, baseB);
-#else
-  // Host-only check (STL or Thrust host mode)
-  for (std::size_t i = 0; i < n_root; ++i) {
-    auto leaf = rag.root[i];
-    assert(std::size_t(leaf.extent(0)) == i + 2);
-    // Also check leaf_span() convenience on host backends
-    auto s = leaf.leaf_span();
-    assert(std::size_t(s.extent(0)) == i + 2);
-    for (std::size_t j = 0; j < i + 2; ++j) {
-      const double expected = baseA + baseB * double(i) + double(j);
-      assert(double(leaf[j]) == expected);
-      assert(double(s[j]) == expected);
-    }
+  SECTION("push_back") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    check_depth2(rag, n_root);
   }
-#endif
-
-  rag.destroy();
-  assert(rag.n_root == 0);
-  assert(rag.total_leaves == 0);
+  SECTION("resize then push_back appends") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      const std::size_t half = n_a(i) / 2;
+      row.resize(half);
+      for (std::size_t j = 0; j < half; ++j)
+        row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+      for (std::size_t j = half; j < n_a(i); ++j)
+        row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("32-bit Index") {
+    auto rag = ragged::build_nd<double, 2, std::uint32_t>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            row.push_back(ragged::only_fill(row, [&] { return val(i, j); }));
+        });
+    static_assert(std::is_same_v<decltype(rag)::index_type, std::uint32_t>);
+    check_depth2(rag, n_root);
+  }
 }
 
-template <class T>
-void test_depth3_resize_leaf_values(std::size_t n_root) {
-  constexpr double ai = 100.0;
-  constexpr double aj = 10.0;
-
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::DefaultExecutionSpace exec;
-  auto rag = PortsOfCall::ragged::build_nd<T, 3>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n2 = i + 1;
-      row.resize(n2);
-      for (std::size_t j = 0; j < n2; ++j) {
+TEST_CASE("ragged depth 3", "[ragged]") {
+  constexpr std::size_t n_root = 29;
+  SECTION("resize + operator[]") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
         auto child = row[j];
-        const std::size_t n3 = j + 1;
-        child.resize(n3);
-        for (std::size_t k = 0; k < n3; ++k) {
-          const T v = PortsOfCall::ragged::only_fill(child, [&] { return T(ai) * T(i) + T(aj) * T(j) + T(k); });
-          child[k] = v;
-        }
+        child.resize(n_b(i, j));
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
       }
-    },
-    exec
-  );
-#else
-  auto rag = PortsOfCall::ragged::build_nd<T, 3>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      const std::size_t n2 = i + 1;
-      row.resize(n2);
-      for (std::size_t j = 0; j < n2; ++j) {
-        auto child = row[j];
-        const std::size_t n3 = j + 1;
-        child.resize(n3);
-        for (std::size_t k = 0; k < n3; ++k) {
-          const T v = PortsOfCall::ragged::only_fill(child, [&] { return T(ai) * T(i) + T(aj) * T(j) + T(k); });
-          child[k] = v;
-        }
-      }
-    }
-  );
-#endif
-
-  auto off1 = test_detail::offsets_to_host(rag, 1);
-  auto off2 = test_detail::offsets_to_host(rag, 2);
-  auto vals = test_detail::values_to_host(rag);
-
-  test_detail::assert_monotone_offsets(off1);
-  test_detail::assert_monotone_offsets(off2);
-  assert(std::size_t(off2.back()) == vals.size());
-  assert(rag.total_leaves == vals.size());
-
-  std::size_t expected_total = 0;
-  for (std::size_t i = 0; i < n_root; ++i) expected_total += (i + 1) * (i + 2) / 2;
-  assert(vals.size() == expected_total);
-
-  // Validate offsets mapping and values
-  for (std::size_t i = 0; i < n_root; ++i) {
-    const std::size_t b2 = static_cast<std::size_t>(off1[i]);
-    const std::size_t e2 = static_cast<std::size_t>(off1[i + 1]);
-    assert(e2 - b2 == i + 1);
-
-    for (std::size_t j = 0; j < i + 1; ++j) {
-      const std::size_t node2 = b2 + j;
-      const std::size_t bl = static_cast<std::size_t>(off2[node2]);
-      const std::size_t el = static_cast<std::size_t>(off2[node2 + 1]);
-      assert(el - bl == j + 1);
-      for (std::size_t k = 0; k < j + 1; ++k) {
-        const T expected = T(ai) * T(i) + T(aj) * T(j) + T(k);
-        assert(vals[bl + k] == expected);
-      }
-    }
+    });
+    check_depth3(rag, n_root);
   }
-
-  // Root-view API validation
-#if defined(RAGGED_USE_KOKKOS)
-  test_detail::kokkos_check_depth3_root_view(rag.root, n_root, ai, aj, exec);
-#elif defined(RAGGED_USE_THRUST) && !defined(RAGGED_THRUST_USE_HOST)
-  test_detail::thrust_check_depth3_root_view(rag.root, n_root, ai, aj);
-#else
-  // Host-only: also check leaf_span() for a couple leaves
-  for (std::size_t i = 0; i < n_root; ++i) {
-    auto lvl2 = rag.root[i];
-    assert(std::size_t(lvl2.extent(0)) == i + 1);
-    for (std::size_t j = 0; j < i + 1; ++j) {
-      auto leaf = lvl2[j];
-      assert(std::size_t(leaf.extent(0)) == j + 1);
-      auto s = leaf.leaf_span();
-      assert(std::size_t(s.extent(0)) == j + 1);
-      for (std::size_t k = 0; k < j + 1; ++k) {
-        const double expected = ai * double(i) + aj * double(j) + double(k);
-        assert(double(leaf[k]) == expected);
-        assert(double(s[k]) == expected);
+  SECTION("emplace_back + push_back") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row.emplace_back();
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child.push_back(ragged::only_fill(child, [&] { return val(i, j, k); }));
       }
-    }
+    });
+    check_depth3(rag, n_root);
   }
-#endif
-
-  rag.destroy();
-  assert(rag.n_root == 0);
-  assert(rag.total_leaves == 0);
+  SECTION("children filled out of order") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t jj = n_a(i); jj-- > 0;) {
+        auto child = row[jj];
+        for (std::size_t k = 0; k < n_b(i, jj); ++k)
+          child.push_back(ragged::only_fill(child, [&] { return val(i, jj, k); }));
+      }
+    });
+    check_depth3(rag, n_root);
+  }
+  SECTION("8-bit Index") {
+    // Small enough that every level fits in uint8_t.
+    auto rag = ragged::build_nd<double, 3, std::uint8_t>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.resize(n_a(i));
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row[j];
+            child.resize(n_b(i, j));
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+          }
+        });
+    check_depth3(rag, n_root);
+  }
 }
 
-template <class T>
-void test_depth3_emplace_push(std::size_t n_root) {
-  constexpr double ai = 200.0;
-  constexpr double aj = 20.0;
-
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::DefaultExecutionSpace exec;
-  auto rag = PortsOfCall::ragged::build_nd<T, 3>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      for (std::size_t j = 0; j < i + 1; ++j) {
-        auto child = row.emplace_back();
-        for (std::size_t k = 0; k < j + 1; ++k) {
-          const T v = PortsOfCall::ragged::only_fill(child, [&] { return T(ai) * T(i) + T(aj) * T(j) + T(k); });
-          child.push_back(v);
+TEST_CASE("ragged depth 4", "[ragged]") {
+  constexpr std::size_t n_root = 23;
+  auto rag = ragged::build_nd<double, 4, std::uint32_t>(
+      n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        row.resize(n_a(i));
+        for (std::size_t j = 0; j < n_a(i); ++j) {
+          auto mid = row[j];
+          for (std::size_t k = 0; k < n_b(i, j); ++k) {
+            auto leaf = mid.emplace_back();
+            leaf.resize(n_c(i, j, k));
+            for (std::size_t l = 0; l < n_c(i, j, k); ++l)
+              leaf[l] = ragged::only_fill(leaf, [&] { return val(i, j, k, l); });
+          }
         }
-      }
-    },
-    exec
-  );
-#else
-  auto rag = PortsOfCall::ragged::build_nd<T, 3>(n_root,
-    PORTABLE_LAMBDA(std::size_t i, auto& row) {
-      for (std::size_t j = 0; j < i + 1; ++j) {
-        auto child = row.emplace_back();
-        for (std::size_t k = 0; k < j + 1; ++k) {
-          const T v = PortsOfCall::ragged::only_fill(child, [&] { return T(ai) * T(i) + T(aj) * T(j) + T(k); });
-          child.push_back(v);
+      });
+
+  std::size_t n2 = 0, n3 = 0, n4 = 0;
+  std::vector<double> expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    for (std::size_t j = 0; j < n_a(i); ++j, ++n2)
+      for (std::size_t k = 0; k < n_b(i, j); ++k, ++n3)
+        for (std::size_t l = 0; l < n_c(i, j, k); ++l, ++n4)
+          expected.push_back(val(i, j, k, l));
+  REQUIRE(rag.offsets[1].size() == n_root + 1);
+  REQUIRE(rag.offsets[2].size() == n2 + 1);
+  REQUIRE(rag.offsets[3].size() == n3 + 1);
+  REQUIRE(rag.total_leaves == n4);
+  REQUIRE(to_host(rag.root().values, rag.total_leaves) == expected);
+
+  const auto root = rag.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged depth4 view", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        auto a = root[i];
+        if (a.size() != n_a(i)) ++fail;
+        for (std::size_t j = 0; j < a.size(); ++j) {
+          auto b = a[j];
+          if (b.size() != n_b(i, j)) ++fail;
+          for (std::size_t k = 0; k < b.size(); ++k) {
+            auto c = b[k];
+            if (c.size() != n_c(i, j, k)) ++fail;
+            for (std::size_t l = 0; l < c.size(); ++l)
+              if (c[l] != val(i, j, k, l)) ++fail;
+          }
         }
-      }
-    }
-  );
-#endif
-
-  auto off1 = test_detail::offsets_to_host(rag, 1);
-  auto off2 = test_detail::offsets_to_host(rag, 2);
-  auto vals = test_detail::values_to_host(rag);
-
-  test_detail::assert_monotone_offsets(off1);
-  test_detail::assert_monotone_offsets(off2);
-  assert(std::size_t(off2.back()) == vals.size());
-  assert(rag.total_leaves == vals.size());
-
-  std::size_t expected_total = 0;
-  for (std::size_t i = 0; i < n_root; ++i) expected_total += (i + 1) * (i + 2) / 2;
-  assert(vals.size() == expected_total);
-
-  // Validate values via offsets mapping
-  for (std::size_t i = 0; i < n_root; ++i) {
-    const std::size_t b2 = static_cast<std::size_t>(off1[i]);
-    for (std::size_t j = 0; j < i + 1; ++j) {
-      const std::size_t node2 = b2 + j;
-      const std::size_t bl = static_cast<std::size_t>(off2[node2]);
-      for (std::size_t k = 0; k < j + 1; ++k) {
-        const T expected = T(ai) * T(i) + T(aj) * T(j) + T(k);
-        assert(vals[bl + k] == expected);
-      }
-    }
-  }
-
-#if defined(RAGGED_USE_KOKKOS)
-  test_detail::kokkos_check_depth3_root_view(rag.root, n_root, ai, aj, exec);
-#elif defined(RAGGED_USE_THRUST) && !defined(RAGGED_THRUST_USE_HOST)
-  test_detail::thrust_check_depth3_root_view(rag.root, n_root, ai, aj);
-#else
-  // Host-only
-  for (std::size_t i = 0; i < n_root; ++i) {
-    auto lvl2 = rag.root[i];
-    assert(std::size_t(lvl2.extent(0)) == i + 1);
-    for (std::size_t j = 0; j < i + 1; ++j) {
-      auto leaf = lvl2[j];
-      assert(std::size_t(leaf.extent(0)) == j + 1);
-      for (std::size_t k = 0; k < j + 1; ++k) {
-        const double expected = ai * double(i) + aj * double(j) + double(k);
-        assert(double(leaf[k]) == expected);
-      }
-    }
-  }
-#endif
-
-  rag.destroy();
-  assert(rag.n_root == 0);
-  assert(rag.total_leaves == 0);
+      },
+      nfail);
+  REQUIRE(nfail == 0);
 }
 
-/*int main(int , char** ) {
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::initialize(argc, argv);
+TEST_CASE("ragged degenerate shapes", "[ragged]") {
+  SECTION("no roots") {
+    auto rag = ragged::build_nd<double, 3>(0, PORTABLE_LAMBDA(std::size_t, auto &row) {
+      row.resize(3);
+    });
+    REQUIRE(rag.n_root == 0);
+    REQUIRE(rag.total_leaves == 0);
+    REQUIRE(rag.root().size() == 0);
+  }
+  SECTION("all rows empty") {
+    constexpr std::size_t n_root = 9;
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t, auto &) {});
+    REQUIRE(rag.total_leaves == 0);
+    REQUIRE(rag.values.size() == 0);
+    const auto off1 = offsets_host(rag, 1);
+    REQUIRE(off1 == std::vector<std::size_t>(n_root + 1, 0));
+    REQUIRE(offsets_host(rag, 2) == std::vector<std::size_t>{0});
+  }
+  SECTION("empty leaves only") {
+    constexpr std::size_t n_root = 9;
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(i % 3);
+    });
+    REQUIRE(rag.total_leaves == 0);
+    const auto off2 = offsets_host(rag, 2);
+    REQUIRE(off2.size() == 9 + 1); // 0+1+2 per three roots
+    REQUIRE(off2 == std::vector<std::size_t>(off2.size(), 0));
+  }
+}
+
+TEST_CASE("ragged destroy releases storage", "[ragged]") {
+  auto rag = ragged::build_nd<double, 2>(11, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    row.resize(n_a(i));
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+  });
+  REQUIRE(rag.values.size() > 0);
+  rag.destroy();
+  REQUIRE(rag.n_root == 0);
+  REQUIRE(rag.total_leaves == 0);
+  REQUIRE(rag.values.size() == 0);
+  REQUIRE(rag.offsets[1].size() == 0);
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged only_fill is skipped in count passes", "[ragged]") {
+  constexpr std::size_t n_root = 17;
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      auto child = row.emplace_back();
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        child.push_back(ragged::only_fill(child, [&] {
+          ++*pcalls;
+          return val(i, j, k);
+        }));
+    }
+  });
+  REQUIRE(calls == rag.total_leaves);
+}
 #endif
-
-  test_depth1_flat_onlyfill<double>(8);
-  test_depth2_resize_onlyfill<double>(8);
-  test_depth3_resize_leaf_values<double>(7);
-  test_depth3_emplace_push<double>(6);
-
-#if defined(RAGGED_USE_KOKKOS)
-  Kokkos::finalize();
-#endif
-
-  std::cout << "ragged_test: all tests passed.\n";
-  return 0;
-}*/

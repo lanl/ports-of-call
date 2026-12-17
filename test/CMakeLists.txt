@@ -50,7 +50,23 @@ if (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Kokkos")
   # this comes with ports-of-call target
   target_compile_definitions(portsofcall_iface INTERFACE PORTABILITY_STRATEGY_KOKKOS)
 elseif (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
-  message(FATAL_ERROR "Cuda tests not yet fully supported")
+  # Enable CUDA language
+  enable_language(CUDA)
+
+  # Find Thrust (should come with CUDA toolkit)
+  find_package(Thrust QUIET)
+  if(NOT Thrust_FOUND)
+    # Thrust should be in CUDA toolkit include path
+    find_path(THRUST_INCLUDE_DIR thrust/version.h
+      HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+    )
+    if(THRUST_INCLUDE_DIR)
+      message(STATUS "Found Thrust in CUDA toolkit: ${THRUST_INCLUDE_DIR}")
+    else()
+      message(FATAL_ERROR "Thrust not found. Please ensure CUDA toolkit is properly installed.")
+    endif()
+  endif()
+
   target_compile_definitions(portsofcall_iface INTERFACE PORTABILITY_STRATEGY_CUDA)
 else()
   target_compile_definitions(portsofcall_iface INTERFACE PORTABILITY_STRATEGY_NONE)
@@ -65,16 +81,20 @@ if(NOT PORTS_OF_CALL_SILENCE_WARNINGS)
     #       back to non-fatal warnings with `-Wno-error=unused-command-line-argument` or we can
     #       turn off that particular warning with `-Wno-unused-command-line-argument`.
     # TODO: find comiler flags for non-GNU compatible compilers
-    target_compile_options(portsofcall_iface INTERFACE
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},GNU>:-Werror;-Wall;-pedantic-errors;-Wunused-parameter>
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},AppleClang>:-Werror;-Wall;-Wunused-parameter>
-        $<$<NOT:$<BOOL:${WIN32}>>:$<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Clang>:-Werror;-Wall;-Wno-unused-command-line-argument>>
-        $<$<BOOL:${WIN32}>:$<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Clang>:-Wall;-Wno-c++98-compat;-Wno-c++98-compat-pedantic>>
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Intel>:-Werror;-w2;-Wunused-variable;-Wunused-parameter;-diag-disable=remark>
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},PGI>:>
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},MSVC>:/permissive->
-        $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},XL>:>
-    )
+    # NOTE: For CUDA backend, nvcc doesn't support GCC-style warnings in the same way,
+    #       so we disable strict warnings for now
+    if (NOT PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
+      target_compile_options(portsofcall_iface INTERFACE
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},GNU>:-Werror;-Wall;-pedantic-errors;-Wunused-parameter>
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},AppleClang>:-Werror;-Wall;-Wunused-parameter>
+          $<$<NOT:$<BOOL:${WIN32}>>:$<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Clang>:-Werror;-Wall;-Wno-unused-command-line-argument>>
+          $<$<BOOL:${WIN32}>:$<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Clang>:-Wall;-Wno-c++98-compat;-Wno-c++98-compat-pedantic>>
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},Intel>:-Werror;-w2;-Wunused-variable;-Wunused-parameter;-diag-disable=remark>
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},PGI>:>
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},MSVC>:/permissive->
+          $<$<IN_LIST:${CMAKE_CXX_COMPILER_ID},XL>:>
+      )
+    endif()
 else()
     # turn off warnings
     # TODO: find comiler flags for non-GNU compatible compilers
@@ -96,6 +116,12 @@ target_compile_definitions(portsofcall_iface INTERFACE
   PORTS_OF_CALL_MAX_SLAB_BLOCK_LOG2=${PORTS_OF_CALL_TEST_MAX_SLAB_BLOCK_LOG2})
 
 add_executable(test_portsofcall test_main.cpp)
+
+# For CUDA portability strategy, compile with CUDA
+if (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
+  set_source_files_properties(test_main.cpp PROPERTIES LANGUAGE CUDA)
+endif()
+
 target_link_libraries(test_portsofcall
   PRIVATE
     ports-of-call::ports-of-call
@@ -119,3 +145,29 @@ target_sources(test_portsofcall
     test_variant.cpp
     "$<$<BOOL:${PORTABILITY_STRATEGY_KOKKOS}>:test_static_vector_kokkos.cpp>"
 )
+
+# For CUDA portability strategy, compile all test files with CUDA
+if (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
+  set_source_files_properties(
+    test_portability.cpp
+    test_array.cpp
+    test_math_utils.cpp
+    test_ragged.cpp
+    test_memory.cpp
+    test_nqt.cpp
+    test_robust_utils.cpp
+    test_static_vector.cpp
+    test_static_vector_iterator.cpp
+    test_variant.cpp
+    PROPERTIES LANGUAGE CUDA
+  )
+  # Set CUDA standard and enable extended lambda
+  set_target_properties(test_portsofcall PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+  )
+  target_compile_options(test_portsofcall PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+  )
+endif()

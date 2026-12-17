@@ -3,17 +3,18 @@
 //
 // Minimal compile-time backend selection.
 // Exposes a single namespace:
-//   namespace ragged = <selected backend>;
+//   namespace PortsOfCall::ragged = <selected backend>;
 //
-// Selection macros:
-//   * -DRAGGED_USE_KOKKOS  -> ragged_kokkos_min
-//   * -DRAGGED_USE_THRUST  -> ragged_thrust_min
-//   * (default)            -> ragged_std_min
+// Selected by the ports-of-call portability strategy:
+//   * PORTABILITY_STRATEGY_KOKKOS -> ragged_kokkos
+//   * PORTABILITY_STRATEGY_CUDA   -> ragged_thrust
+//   * PORTABILITY_STRATEGY_NONE   -> ragged_std
 //
 // All backends provide:
 //   * ragged::build_nd<T,DepthDims,Index>(n_root, body [, exec_or_stream_or_ignored])
 //   * ragged::only_fill(row, lambda)
 //   * ragged::span<T>
+// See ragged/ragged_offsets_core.hpp for the body contract.
 
 #include <ports-of-call/portability.hpp>
 

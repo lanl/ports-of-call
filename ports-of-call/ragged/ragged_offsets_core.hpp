@@ -1,37 +1,46 @@
 #pragma once
-// ragged_offsets_core_min_v1.hpp
+// ragged_offsets_core.hpp
 //
-// Minimal, low-memory ragged-ND builder core (offsets-only).
+// Backend-agnostic core for building contiguous ragged arrays (CSR-style: one contiguous
+// values buffer plus one offsets array per nesting level).
 //
-// Public surface is provided by backend wrappers (std / thrust / kokkos).
-// This core contains:
-//   * small portable span
-//   * lazy offsets-based views (no span-of-spans materialization)
-//   * count/fill proxies with vector-like API: resize / operator[] / emplace_back / push_back
-//   * only_fill(row, lambda) helper (compile-time eliminated in count phase)
+// The public surface is provided by the backend wrappers (std / thrust / kokkos):
+//   build_nd<T, DepthDims, Index>(n_root, body [, exec]) runs body(i, row) for each root
+//   i in [0, n_root), where `row` is a vector-like proxy supporting
+//     * resize(n), operator[](j), emplace_back()   on non-leaf levels
+//     * resize(n), operator[](j), push_back(v)     on the leaf level
+//   DepthDims >= 2 keeps levels 1..DepthDims-1 of offsets; DepthDims == 1 builds the same
+//   rows as DepthDims == 2 but keeps only the concatenated values (ordered compaction).
 //
-// Assumptions / simplifications vs earlier versions:
-//   * body is required to be invocable as: body(std::size_t i, Row& row)
-//   * no exec-first overloads; wrappers may choose their own convenience overloads.
-//   * only a single public builder name is expected: build_nd(...)
+// The body runs once per offsets level to count (DepthDims - 1 times, at least once) and
+// once more to fill values, so it must be deterministic and must obey:
+//   * Make the same resize / emplace_back / push_back calls with the same sizes in every pass.
+//   * Sizes may only grow; shrinking a row with resize is not supported.
+//   * Element values are only meaningful in the fill pass. Wrap expensive value computations
+//     in only_fill(row, f): f is not called in count passes.
+//   * Use a single handle per node: `auto child = row[j];` then work through `child`.
+//     Each fresh handle appends from position 0, so `row[j].push_back(a); row[j].push_back(b);`
+//     does not append twice.
+//   * Elements the body never writes are left uninitialized.
+//   * Index must be able to represent the number of nodes at every level and the number of
+//     leaves. This is checked on the host for the std and Kokkos backends.
+// Debug builds (no NDEBUG) check fill-pass writes against the counted sizes.
 //
 // Backend concept required by build_nd_impl:
 //   struct Backend {
-//     template<class U> using vector = ...;
+//     template <class U> using vector = ...;        // resize(n) may leave contents uninitialized
 //     static U* raw_ptr(vector<U>&);
 //     static const U* raw_ptr(const vector<U>&);
-//     static void fill(vector<U>&, const U& value, Exec exec);
-//     static void inclusive_scan_inplace(vector<U>&, size_t start, Exec exec); // start is always 1 in this core
-//     static void for_each_index(size_t n, Functor f, Exec exec);              // calls f(size_t)
-//     static U read_back(const vector<U>&, size_t idx, Exec exec);
+//     static void for_each_index(std::size_t n, const F& f, Exec exec); // f(i), i in [0, n); may be async
+//     static std::size_t inclusive_scan(vector<Index>& v, Exec exec);   // in place; returns the
+//                                                                        // total; blocks the host
 //   };
-//
-// Portability macros:
-//   PORTABLE_INLINE_FUNCTION, PORTABLE_LAMBDA, PORTABLE_ABORT are used.
+
+#include <ports-of-call/portability.hpp>
+#include <ports-of-call/portable_errors.hpp>
 
 #include <array>
 #include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -48,8 +57,8 @@ struct span {
   using value_type = std::remove_cv_t<T>;
   using size_type = std::size_t;
   using difference_type = std::ptrdiff_t;
-  using pointer = T*;
-  using reference = T&;
+  using pointer = T *;
+  using reference = T &;
 
   pointer p = nullptr;
   size_type n = 0;
@@ -59,329 +68,290 @@ struct span {
 
   PORTABLE_INLINE_FUNCTION constexpr pointer data() const noexcept { return p; }
   PORTABLE_INLINE_FUNCTION constexpr size_type size() const noexcept { return n; }
-  PORTABLE_INLINE_FUNCTION constexpr size_type extent(const int d) const noexcept { return (d == 0) ? n : 0u; }
+  PORTABLE_INLINE_FUNCTION constexpr size_type extent(const int d) const noexcept {
+    return (d == 0) ? n : 0u;
+  }
 
-  PORTABLE_INLINE_FUNCTION constexpr reference operator[](size_type i) const noexcept { return p[i]; }
+  PORTABLE_INLINE_FUNCTION constexpr reference operator[](size_type i) const noexcept {
+    return p[i];
+  }
   PORTABLE_INLINE_FUNCTION constexpr pointer begin() const noexcept { return p; }
   PORTABLE_INLINE_FUNCTION constexpr pointer end() const noexcept { return p + n; }
 };
 
 // ============================================================
-// only_fill(row, lambda)
+// only_fill(row, f): f() in the fill pass, a default-constructed dummy in count passes
 // ============================================================
-
-template <class R>
-struct LazyValue {
-  R value;
-  PORTABLE_INLINE_FUNCTION operator R() const { return value; }
-};
 
 struct NoOpValue {
   template <class R>
-  PORTABLE_INLINE_FUNCTION operator R() const { return R{}; }
+  PORTABLE_INLINE_FUNCTION constexpr operator R() const noexcept {
+    return R{};
+  }
 };
 
 template <class Row, class F>
-PORTABLE_INLINE_FUNCTION auto only_fill(const Row& /*row*/, F&& f) {
-  // Requires Row to have: static constexpr bool is_fill_phase;
-  if constexpr (std::decay_t<Row>::is_fill_phase) {
-    using R = decltype(f());
-    return LazyValue<R>{ f() };
+PORTABLE_INLINE_FUNCTION auto only_fill(const Row &, F &&f) {
+  if constexpr (Row::is_fill_phase) {
+    return f();
   } else {
     return NoOpValue{};
   }
 }
 
-// ============================================================
-// Pointer table (device-friendly) for offsets pointers
-// ============================================================
-
-template <class P, int N>
-struct ptr_table {
-  P p[N]{};
-  PORTABLE_INLINE_FUNCTION constexpr const P* data() const noexcept { return p; }
-  PORTABLE_INLINE_FUNCTION constexpr P* data() noexcept { return p; }
-};
-
-// ============================================================
-// Shared utilities
-// ============================================================
-
+// Count-pass stand-in for a leaf element: swallows assignments.
 struct NoOpElem {
   template <class U>
-  PORTABLE_INLINE_FUNCTION constexpr NoOpElem& operator=(const U&) noexcept { return *this; }
+  PORTABLE_INLINE_FUNCTION constexpr NoOpElem &operator=(const U &) noexcept {
+    return *this;
+  }
 };
 
-template <class T>
-struct dependent_false : std::false_type {};
+// Device-friendly table of per-level offsets pointers. p[d] is valid for d = 1..Depth-1.
+template <class Index, int Depth>
+struct offsets_table {
+  const Index *p[Depth]{};
+};
 
 // ============================================================
-// Lazy offsets-based access views (offsets-only)
+// Read access: node views over finished offsets
 // ============================================================
 
-template <class T, int DepthDims, int CurDepth, class Index, class ValuePtr>
-struct OffsetsSubView;
+// Node at level Cur. Its children (or, at the leaf level, its values) occupy [b, e).
+template <class E, int Depth, int Cur, class Index>
+struct NodeView {
+  static_assert(1 <= Cur && Cur < Depth);
+  static constexpr bool is_leaf = (Cur == Depth - 1);
 
-template <class T, int DepthDims, class Index, class ValuePtr>
-struct OffsetsRootView {
-  static_assert(DepthDims >= 2);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
-  static_assert(std::is_pointer_v<ValuePtr>, "ValuePtr must be a pointer type.");
-  static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<ValuePtr>>, T>,
-                "ValuePtr must be a pointer to T (or const T).");
+  offsets_table<Index, Depth> off;
+  E *values;
+  Index b, e;
 
-  ptr_table<const Index*, DepthDims> off{}; // off.p[d] valid for d=1..DepthDims-1
-  ValuePtr values = nullptr;
+  PORTABLE_INLINE_FUNCTION NodeView(const offsets_table<Index, Depth> &o, E *v, Index node)
+      : off(o), values(v), b(o.p[Cur][node]), e(o.p[Cur][node + 1]) {}
+
+  PORTABLE_INLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
+  PORTABLE_INLINE_FUNCTION std::size_t extent(const int d) const noexcept {
+    return (d == 0) ? size() : 0u;
+  }
+
+  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+    requires(!is_leaf)
+  {
+    return NodeView<E, Depth, Cur + 1, Index>(off, values, static_cast<Index>(b + j));
+  }
+  PORTABLE_INLINE_FUNCTION E &operator[](const std::size_t j) const
+    requires(is_leaf)
+  {
+    return values[b + j];
+  }
+
+  PORTABLE_INLINE_FUNCTION E *data() const
+    requires(is_leaf)
+  {
+    return values + b;
+  }
+  PORTABLE_INLINE_FUNCTION span<E> leaf_span() const
+    requires(is_leaf)
+  {
+    return span<E>(data(), size());
+  }
+};
+
+template <class E, int Depth, class Index>
+struct RootView {
+  offsets_table<Index, Depth> off{};
+  E *values = nullptr;
   std::size_t n_root = 0;
 
-  PORTABLE_INLINE_FUNCTION
-  std::size_t extent(const int d) const noexcept { return (d == 0) ? n_root : 0u; }
-
-  PORTABLE_INLINE_FUNCTION
-  auto operator[](const std::size_t i) const noexcept {
-    return OffsetsSubView<T, DepthDims, 1, Index, ValuePtr>(off, values, static_cast<Index>(i));
+  PORTABLE_INLINE_FUNCTION std::size_t size() const noexcept { return n_root; }
+  PORTABLE_INLINE_FUNCTION std::size_t extent(const int d) const noexcept {
+    return (d == 0) ? n_root : 0u;
   }
-};
-
-template <class T, int DepthDims, int CurDepth, class Index, class ValuePtr>
-struct OffsetsSubView {
-  static_assert(DepthDims >= 2);
-  static_assert(1 <= CurDepth && CurDepth < DepthDims);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
-  static_assert(std::is_pointer_v<ValuePtr>, "ValuePtr must be a pointer type.");
-  static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<ValuePtr>>, T>,
-                "ValuePtr must be a pointer to T (or const T).");
-
-  ptr_table<const Index*, DepthDims> off{};
-  ValuePtr values = nullptr;
-  Index node_id = 0;
-
-  PORTABLE_INLINE_FUNCTION constexpr OffsetsSubView() noexcept = default;
-  PORTABLE_INLINE_FUNCTION constexpr OffsetsSubView(ptr_table<const Index*, DepthDims> o, ValuePtr v, Index id) noexcept
-    : off(o), values(v), node_id(id) {}
-
-  PORTABLE_INLINE_FUNCTION
-  std::size_t extent(const int d) const noexcept {
-    if (d != 0) return 0u;
-    const std::size_t b = static_cast<std::size_t>(off.p[CurDepth][node_id]);
-    const std::size_t e = static_cast<std::size_t>(off.p[CurDepth][node_id + 1]);
-    return e - b;
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  auto operator[](const std::size_t idx) const noexcept {
-    const Index child = static_cast<Index>(off.p[CurDepth][node_id] + static_cast<Index>(idx));
-    return OffsetsSubView<T, DepthDims, CurDepth + 1, Index, ValuePtr>(off, values, child);
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  std::remove_pointer_t<ValuePtr>& operator[](const std::size_t idx) const noexcept {
-    const std::size_t start = static_cast<std::size_t>(off.p[CurDepth][node_id]);
-    return values[start + idx];
-  }
-
-  // Leaf-only contiguous pointer
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  ValuePtr data() const noexcept {
-    return values + static_cast<std::size_t>(off.p[CurDepth][node_id]);
-  }
-
-  // Leaf-only contiguous span
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  span<std::remove_pointer_t<ValuePtr>> leaf_span() const noexcept {
-    return span<std::remove_pointer_t<ValuePtr>>(data(), extent(0));
+  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t i) const {
+    return NodeView<E, Depth, 1, Index>(off, values, static_cast<Index>(i));
   }
 };
 
 // ============================================================
-// Count + fill proxies (body(i, row))
+// Count pass proxy for level Target
+// ============================================================
+//
+// Cur <  Target: navigates through the finished offsets of levels < Target.
+// Cur == Target: counts this node's children (or values). The root row (Target == 1) is the
+//                only handle to its node, so it counts in a register and the kernel stores the
+//                result; deeper nodes may have several handles, so they count in memory
+//                (read-modify-write), which keeps fill-pass writes in bounds.
+// Cur >  Target: inert.
+// Handles are non-copyable so the root row cannot be duplicated (prvalue returns still work).
+
+template <class T, int Depth, int Target, int Cur, class Index>
+struct CountRow {
+  static_assert(1 <= Target && Target < Depth);
+  static_assert(1 <= Cur && Cur < Depth);
+  static constexpr bool is_fill_phase = false;
+  static constexpr bool is_leaf = (Cur == Depth - 1);
+  static constexpr bool counts_in_memory = (Cur == Target && Target > 1);
+
+  offsets_table<Index, Depth> off;
+  Index *counts;
+  Index id;         // Cur < Target: first child; Cur == Target: this node
+  Index cursor = 0; // append position (Cur == Target == 1: the count itself)
+
+  PORTABLE_INLINE_FUNCTION CountRow(const offsets_table<Index, Depth> &o, Index *c, Index node)
+      : off(o), counts(c), id(node) {
+    if constexpr (Cur < Target) id = o.p[Cur][node];
+  }
+  CountRow(const CountRow &) = delete;
+  CountRow &operator=(const CountRow &) = delete;
+
+  PORTABLE_INLINE_FUNCTION void resize(const std::size_t n) {
+    cursor = static_cast<Index>(n);
+    if constexpr (counts_in_memory) counts[id] = cursor;
+  }
+
+  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+    requires(!is_leaf)
+  {
+    return child(static_cast<Index>(j));
+  }
+  PORTABLE_INLINE_FUNCTION NoOpElem operator[](std::size_t) const
+    requires(is_leaf)
+  {
+    return {};
+  }
+
+  PORTABLE_INLINE_FUNCTION auto emplace_back()
+    requires(!is_leaf)
+  {
+    const Index j = cursor;
+    grow();
+    return child(j);
+  }
+  PORTABLE_INLINE_FUNCTION void push_back(const T &)
+    requires(is_leaf)
+  {
+    grow();
+  }
+
+ private:
+  PORTABLE_INLINE_FUNCTION void grow() {
+    ++cursor;
+    if constexpr (counts_in_memory) ++counts[id];
+  }
+  PORTABLE_INLINE_FUNCTION auto child(const Index j) const {
+    using child_t = CountRow<T, Depth, Target, Cur + 1, Index>;
+    if constexpr (Cur < Target) {
+      return child_t(off, counts, static_cast<Index>(id + j));
+    } else {
+      return child_t(off, counts, Index(0));
+    }
+  }
+};
+
+// ============================================================
+// Fill pass proxy
 // ============================================================
 
-// 1D count/fill rows ---------------------------------------------
-
-template <class T>
-struct RowCounter1D {
-  static constexpr bool is_fill_phase = false;
-  std::size_t c = 0;
-
-  PORTABLE_INLINE_FUNCTION void resize(std::size_t n) noexcept { c = n; } // last wins
-  PORTABLE_INLINE_FUNCTION void push_back(const T&) noexcept { ++c; }
-  PORTABLE_INLINE_FUNCTION NoOpElem operator[](std::size_t) const noexcept { return {}; }
-};
-
-template <class T, class ValuePtr>
-struct RowFiller1DPtr {
+template <class T, int Depth, int Cur, class Index>
+struct FillRow : NodeView<T, Depth, Cur, Index> {
+  using base_t = NodeView<T, Depth, Cur, Index>;
+  using base_t::is_leaf;
   static constexpr bool is_fill_phase = true;
 
-  static_assert(std::is_pointer_v<ValuePtr>, "ValuePtr must be a pointer type.");
-  static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<ValuePtr>>, T>,
-                "ValuePtr must be a pointer to T (or const T).");
-
-  ValuePtr p = nullptr;
-  std::size_t k = 0;
-
-  PORTABLE_INLINE_FUNCTION void resize(std::size_t n) noexcept { k = n; }
-  PORTABLE_INLINE_FUNCTION void push_back(const T& v) noexcept { p[k++] = v; }
-  PORTABLE_INLINE_FUNCTION std::remove_pointer_t<ValuePtr>& operator[](std::size_t i) const noexcept { return p[i]; }
-};
-
-// ND count proxy ---------------------------------------------------
-
-template <class T, int DepthDims, int TargetDepth, int CurDepth, class Index>
-struct CountProxy {
-  static constexpr bool is_fill_phase = false;
-
-  static_assert(DepthDims >= 2);
-  static_assert(1 <= TargetDepth && TargetDepth <= DepthDims - 1);
-  static_assert(1 <= CurDepth && CurDepth <= DepthDims - 1);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
-
-  Index* counts = nullptr;             // counts for TargetDepth
-  const Index* const* off = nullptr;   // offsets pointers for depths < TargetDepth
-  Index node_id = 0;
-  Index cursor = 0; // append cursor (after resize)
-
-  PORTABLE_INLINE_FUNCTION
-  constexpr CountProxy(Index* c, const Index* const* o, Index id) noexcept : counts(c), off(o), node_id(id) {}
-
-  PORTABLE_INLINE_FUNCTION
-  void resize(const std::size_t n_) noexcept {
-    const Index maxv = (std::numeric_limits<Index>::max)();
-    const std::size_t imax = static_cast<std::size_t>(maxv);
-    const Index n = static_cast<Index>(n_ > imax ? imax : n_);
-    cursor = n;
-    if constexpr (CurDepth == TargetDepth) counts[node_id] = n;
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  auto emplace_back() noexcept {
-    const Index idx = cursor++;
-    if constexpr (CurDepth == TargetDepth) {
-      counts[node_id] = static_cast<Index>(counts[node_id] + 1);
-      return CountProxy<T, DepthDims, TargetDepth, CurDepth + 1, Index>(counts, off, 0);
-    } else if constexpr (CurDepth < TargetDepth) {
-      const Index child = static_cast<Index>(off[CurDepth][node_id] + idx);
-      return CountProxy<T, DepthDims, TargetDepth, CurDepth + 1, Index>(counts, off, child);
-    } else {
-      return CountProxy<T, DepthDims, TargetDepth, CurDepth + 1, Index>(counts, off, 0);
-    }
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  auto operator[](const std::size_t idx_) const noexcept {
-    const Index idx = static_cast<Index>(idx_);
-    if constexpr (CurDepth < TargetDepth) {
-      const Index child = static_cast<Index>(off[CurDepth][node_id] + idx);
-      return CountProxy<T, DepthDims, TargetDepth, CurDepth + 1, Index>(counts, off, child);
-    } else {
-      return CountProxy<T, DepthDims, TargetDepth, CurDepth + 1, Index>(counts, off, 0);
-    }
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  NoOpElem operator[](std::size_t) const noexcept { return {}; }
-
-  // leaf-only push_back: counts only when TargetDepth is the leaf depth
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  void push_back(const T&) noexcept {
-    if constexpr (TargetDepth == DepthDims - 1) {
-      counts[node_id] = static_cast<Index>(counts[node_id] + 1);
-      cursor = static_cast<Index>(cursor + 1);
-    }
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  void push_back(const T&) noexcept {
-    static_assert(dependent_false<T>::value,
-                  "ragged count phase: push_back(value) is only valid at the leaf container depth.");
-  }
-};
-
-// ND fill proxy -----------------------------------------------------
-
-template <class T, int DepthDims, int CurDepth, class Index, class ValuePtr>
-struct FillProxy {
-  static constexpr bool is_fill_phase = true;
-
-  static_assert(DepthDims >= 2);
-  static_assert(1 <= CurDepth && CurDepth <= DepthDims - 1);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
-  static_assert(std::is_pointer_v<ValuePtr>, "ValuePtr must be a pointer type.");
-  static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<ValuePtr>>, T>,
-                "ValuePtr must be a pointer to T (or const T).");
-
-  const Index* const* off = nullptr;
-  ValuePtr values = nullptr;
-  Index node_id = 0;
   Index cursor = 0;
 
-  PORTABLE_INLINE_FUNCTION
-  constexpr FillProxy(const Index* const* o, ValuePtr v, Index id) noexcept : off(o), values(v), node_id(id) {}
+  PORTABLE_INLINE_FUNCTION FillRow(const offsets_table<Index, Depth> &o, T *v, Index node)
+      : base_t(o, v, node) {}
+  FillRow(const FillRow &) = delete;
+  FillRow &operator=(const FillRow &) = delete;
 
-  PORTABLE_INLINE_FUNCTION
-  std::size_t extent(const int d) const noexcept {
-    if (d != 0) return 0u;
-    const std::size_t b = static_cast<std::size_t>(off[CurDepth][node_id]);
-    const std::size_t e = static_cast<std::size_t>(off[CurDepth][node_id + 1]);
-    return e - b;
+  PORTABLE_INLINE_FUNCTION void resize(const std::size_t n) {
+    PORTABLE_REQUIRE(n <= this->size(), "ragged::build_nd: fill pass resize exceeds counted size");
+    cursor = static_cast<Index>(n);
   }
 
-  PORTABLE_INLINE_FUNCTION
-  void resize(const std::size_t n) noexcept { cursor = static_cast<Index>(n); }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  auto emplace_back() noexcept {
-    const Index child = static_cast<Index>(off[CurDepth][node_id] + cursor++);
-    return FillProxy<T, DepthDims, CurDepth + 1, Index, ValuePtr>(off, values, child);
+  PORTABLE_INLINE_FUNCTION auto operator[](const std::size_t j) const
+    requires(!is_leaf)
+  {
+    PORTABLE_REQUIRE(j < this->size(), "ragged::build_nd: row index out of range");
+    return FillRow<T, Depth, Cur + 1, Index>(this->off, this->values,
+                                             static_cast<Index>(this->b + j));
+  }
+  PORTABLE_INLINE_FUNCTION T &operator[](const std::size_t j) const
+    requires(is_leaf)
+  {
+    PORTABLE_REQUIRE(j < this->size(), "ragged::build_nd: row index out of range");
+    return this->values[this->b + j];
   }
 
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  void push_back(const T& v) noexcept {
-    const std::size_t start = static_cast<std::size_t>(off[CurDepth][node_id]);
-    values[start + static_cast<std::size_t>(cursor++)] = v;
+  PORTABLE_INLINE_FUNCTION auto emplace_back()
+    requires(!is_leaf)
+  {
+    PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: emplace_back exceeds counted size");
+    return FillRow<T, Depth, Cur + 1, Index>(this->off, this->values,
+                                             static_cast<Index>(this->b + cursor++));
   }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  void push_back(const T&) noexcept {
-    static_assert(dependent_false<T>::value,
-                  "ragged fill phase: push_back(value) is only valid at the leaf container depth.");
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D < DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  auto operator[](const std::size_t idx) const noexcept {
-    const Index child = static_cast<Index>(off[CurDepth][node_id] + static_cast<Index>(idx));
-    return FillProxy<T, DepthDims, CurDepth + 1, Index, ValuePtr>(off, values, child);
-  }
-
-  template <int D = CurDepth, typename std::enable_if_t<(D == DepthDims - 1), int> = 0>
-  PORTABLE_INLINE_FUNCTION
-  std::remove_pointer_t<ValuePtr>& operator[](const std::size_t idx) const noexcept {
-    const std::size_t start = static_cast<std::size_t>(off[CurDepth][node_id]);
-    return values[start + idx];
+  PORTABLE_INLINE_FUNCTION void push_back(const T &v)
+    requires(is_leaf)
+  {
+    PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: push_back exceeds counted size");
+    this->values[this->b + cursor++] = v;
   }
 };
 
 // ============================================================
-// Owning container: contiguous values + offsets-only root view
+// Kernels (namespace scope: CUDA forbids host-function-local types as kernel arguments)
+// ============================================================
+
+// Count pass for level Target: writes all of out[0..n_Target] (out[k + 1] = size of node k).
+template <class T, int Depth, int Target, class Index, class Body>
+struct CountKernel {
+  offsets_table<Index, Depth> off; // levels < Target
+  Index *out;
+  Body body;
+
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const {
+    Index *counts = out + 1;
+    if (i == 0) out[0] = 0;
+    if constexpr (Target > 1) {
+      // Zero the counts of the level-Target nodes owned by root i. These ranges partition
+      // [0, n_Target), so no separate fill pass is needed.
+      Index lo = static_cast<Index>(i), hi = static_cast<Index>(i + 1);
+      for (int d = 1; d < Target; ++d) {
+        lo = off.p[d][lo];
+        hi = off.p[d][hi];
+      }
+      for (Index k = lo; k < hi; ++k)
+        counts[k] = 0;
+    }
+    CountRow<T, Depth, Target, 1, Index> row(off, counts, static_cast<Index>(i));
+    body(i, row);
+    if constexpr (Target == 1) counts[i] = row.cursor;
+  }
+};
+
+template <class T, int Depth, class Index, class Body>
+struct FillKernel {
+  offsets_table<Index, Depth> off;
+  T *values;
+  Body body;
+
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const {
+    FillRow<T, Depth, 1, Index> row(off, values, static_cast<Index>(i));
+    body(i, row);
+  }
+};
+
+// ============================================================
+// Owning container: contiguous values + offsets
 // ============================================================
 
 template <class Backend, class T, int DepthDims, class Index>
 struct ContiguousRaggedOffsets {
   static_assert(DepthDims >= 1);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
+  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>,
+                "Index must be an unsigned integral type.");
 
   template <class U>
   using vec_t = typename Backend::template vector<U>;
@@ -389,264 +359,98 @@ struct ContiguousRaggedOffsets {
   using value_type = T;
   using index_type = Index;
 
-  // offsets[d] valid for d=1..DepthDims-1 when DepthDims>=2. offsets[0] unused.
-  std::array< vec_t<Index>, (DepthDims >= 2 ? DepthDims : 1) > offsets{};
+  // For d = 1..DepthDims-1, node k of level d owns [offsets[d][k], offsets[d][k+1]) of the
+  // next level (values at the last level). offsets[0] is unused; DepthDims == 1 keeps none.
+  // All offsets are empty when n_root == 0.
+  std::array<vec_t<Index>, DepthDims> offsets{};
   vec_t<T> values{};
 
   std::size_t n_root = 0;
   std::size_t total_leaves = 0;
 
-  using root_view_t = std::conditional_t<
-    (DepthDims == 1),
-    span<T>,
-    OffsetsRootView<T, DepthDims, Index, T*>
-  >;
+  // Lightweight view, cheap to copy into kernels: span<T> of all values for DepthDims == 1,
+  // otherwise root[i][j]...[k]. Views alias this container's storage.
+  auto root() { return make_root<T>(*this); }
+  auto root() const { return make_root<const T>(*this); }
 
-  root_view_t root{};
+  void destroy() { *this = ContiguousRaggedOffsets{}; }
 
-  void destroy() {
-    values = vec_t<T>();
-    for (auto& o : offsets) o = vec_t<Index>();
-    root = root_view_t();
-    n_root = 0;
-    total_leaves = 0;
+ private:
+  template <class E, class Self>
+  static auto make_root(Self &self) {
+    E *v = Backend::raw_ptr(self.values);
+    if constexpr (DepthDims == 1) {
+      return span<E>(v, self.total_leaves);
+    } else {
+      RootView<E, DepthDims, Index> r;
+      for (int d = 1; d < DepthDims; ++d)
+        r.off.p[d] = Backend::raw_ptr(self.offsets[d]);
+      r.values = v;
+      r.n_root = self.n_root;
+      return r;
+    }
   }
 };
 
 // ============================================================
-// Internal: build offsets (count + inclusive_scan) per depth
+// Builder
 // ============================================================
 
-template <class Backend, class T, int DepthDims, class Index, int TargetDepth, class Body, class Exec>
-inline void count_and_scan_depth(
-  std::size_t n_root,
-  const std::array<typename Backend::template vector<Index>, (DepthDims >= 2 ? DepthDims : 1)>& offsets_prev,
-  std::size_t n_nodes_at_target,
-  typename Backend::template vector<Index>& out_offsets,
-  std::size_t& out_total,
-  const Body& body,
-  Exec exec
-) {
-  static_assert(DepthDims >= 2);
-  static_assert(1 <= TargetDepth && TargetDepth <= DepthDims - 1);
-
-  if (n_nodes_at_target == 0) {
-    out_offsets.resize(1);
-    Backend::fill(out_offsets, Index(0), exec);
-    out_total = 0;
-    return;
-  }
-
-  out_offsets.resize(n_nodes_at_target + 1);
-  Backend::fill(out_offsets, Index(0), exec); // counts start at 0 (also sets out_offsets[0]=0)
-
-  Index* counts_p = Backend::raw_ptr(out_offsets) + 1; // counts live in out_offsets(i+1)
-
-  ptr_table<const Index*, DepthDims> off_ptrs{};
-  for (int d = 0; d < DepthDims; ++d) off_ptrs.p[d] = nullptr;
-  for (int d = 1; d <= TargetDepth - 1; ++d) off_ptrs.p[d] = Backend::raw_ptr(offsets_prev[d]);
-
-  // Capture body by value into the kernel (device correctness).
-  const Body body_c = body;
-
-  struct Kernel {
-    Index* counts;
-    ptr_table<const Index*, DepthDims> off;
-    Body body;
-
-    PORTABLE_INLINE_FUNCTION void operator()(std::size_t i) const {
-      CountProxy<T, DepthDims, TargetDepth, 1, Index> row(counts, off.data(), static_cast<Index>(i));
-      body(i, row);
-    }
-  };
-
-  Backend::for_each_index(n_root, Kernel{counts_p, off_ptrs, body_c}, exec);
-
-  Backend::inclusive_scan_inplace(out_offsets, 1, exec);
-
-  const Index last = Backend::read_back(out_offsets, n_nodes_at_target, exec);
-  out_total = static_cast<std::size_t>(last);
+template <class Index>
+inline void require_fits(const std::size_t n) {
+  PORTABLE_ALWAYS_REQUIRE(n <= static_cast<std::size_t>((std::numeric_limits<Index>::max)()),
+                          "ragged::build_nd: Index type is too narrow for this ragged array");
 }
 
-template <class Backend, class T, int DepthDims, class Index, int TargetDepth, class Body, class Exec>
-struct BuildDepth {
-  static void run(
-    std::size_t n_root,
-    std::array<typename Backend::template vector<Index>, (DepthDims >= 2 ? DepthDims : 1)>& offsets,
-    std::array<std::size_t, DepthDims + 1>& n_nodes,
-    std::size_t& total_leaves,
-    const Body& body,
-    Exec exec
-  ) {
-    static_assert(DepthDims >= 2);
-
-    const std::size_t n_t = n_nodes[TargetDepth];
-
-    std::size_t total_next = 0;
-    count_and_scan_depth<Backend, T, DepthDims, Index, TargetDepth>(
-      n_root, offsets, n_t, offsets[TargetDepth], total_next, body, exec
-    );
-
-    if constexpr (TargetDepth < DepthDims - 1) {
-      n_nodes[TargetDepth + 1] = total_next;
-      BuildDepth<Backend, T, DepthDims, Index, TargetDepth + 1, Body, Exec>::run(
-        n_root, offsets, n_nodes, total_leaves, body, exec
-      );
-    } else {
-      total_leaves = total_next;
-    }
-  }
-};
-
-// ============================================================
-// Core builder entry point (backend-parametric)
-// ============================================================
-
-template <class T, int DepthDims, class Index, class Body, int TD>
-struct check_count_proxy_invocable {
-  static void run() {
-    using row_t = CountProxy<T, DepthDims, TD, 1, Index>;
-    static_assert(
-      std::is_invocable<const Body&, std::size_t, row_t&>::value,
-      "ragged::build_nd: body must be invocable as body(size_t, row)."
-    );
-  }
-};
-
-template <class T, int DepthDims, class Index, class Body, int... Is>
-inline void check_all_count_proxies(std::integer_sequence<int, Is...>) {
-  // Is... = 0..MaxT-1  => TargetDepth = Is+1
-  (check_count_proxy_invocable<T, DepthDims, Index, Body, Is + 1>::run(), ...);
+// Count pass + scan for one level; returns the number of nodes (or values) on the next level.
+template <class Backend, class T, int Depth, int Level, class Index, class Body, class Exec>
+std::size_t count_level(typename Backend::template vector<Index> &level_off,
+                        offsets_table<Index, Depth> &off, const std::size_t n_nodes,
+                        const std::size_t n_root, const Body &body, Exec exec) {
+  level_off.resize(n_nodes + 1);
+  Index *p = Backend::raw_ptr(level_off);
+  Backend::for_each_index(n_root, CountKernel<T, Depth, Level, Index, Body>{off, p, body},
+                          exec);
+  const std::size_t total = Backend::inclusive_scan(level_off, exec);
+  require_fits<Index>(total);
+  off.p[Level] = p;
+  return total;
 }
 
 template <class Backend, class T, int DepthDims, class Index, class Body, class Exec>
 ContiguousRaggedOffsets<Backend, T, DepthDims, Index>
-build_nd_impl(std::size_t n_root, Body body, Exec exec) {
-  static_assert(DepthDims >= 1);
-  static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>, "Index must be an unsigned integral type.");
-
+build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
   using out_t = ContiguousRaggedOffsets<Backend, T, DepthDims, Index>;
 
-  out_t out{};
-  out.n_root = n_root;
-  out.total_leaves = 0;
-
-  if (n_root == 0) return out;
-
-  // Signature checks (compile time).
   if constexpr (DepthDims == 1) {
-    using row_count_t = RowCounter1D<T>;
-    using row_fill_t  = RowFiller1DPtr<T, T*>;
-    static_assert(std::is_invocable_v<const Body&, std::size_t, row_count_t&>,
-                  "ragged::build_nd: body must be invocable as body(size_t, row).");
-    static_assert(std::is_invocable_v<const Body&, std::size_t, row_fill_t&>,
-                  "ragged::build_nd: body must be invocable as body(size_t, row).");
-  } else {
-    constexpr int MaxT = DepthDims - 1;
-
-    check_all_count_proxies<T, DepthDims, Index, Body>(
-    std::make_integer_sequence<int, MaxT>{});
-
-    using row_fill_t = FillProxy<T, DepthDims, 1, Index, T*>;
-    static_assert(std::is_invocable_v<const Body&, std::size_t, row_fill_t&>,
-                  "ragged::build_nd: body must be invocable as body(size_t, row).");
-  }
-
-  const Body& body_ref = body;
-
-  if constexpr (DepthDims == 1) {
-    // Ordered flat-vector build:
-    // store counts in off(i+1), inclusive-scan to offsets, allocate values, then fill.
-    typename Backend::template vector<Index> off;
-    off.resize(n_root + 1);
-    Backend::fill(off, Index(0), exec);
-
-    Index* off_p = Backend::raw_ptr(off);
-
-    const Body body_c = body_ref;
-
-    struct Count1 {
-      Index* off;
-      Body body;
-
-      PORTABLE_INLINE_FUNCTION void operator()(std::size_t i) const {
-        RowCounter1D<T> cnt{};
-        body(i, cnt);
-
-        const std::size_t c = cnt.c;
-        const std::size_t imax = static_cast<std::size_t>((std::numeric_limits<Index>::max)());
-        off[i + 1] = static_cast<Index>(c > imax ? imax : c);
-      }
-    };
-
-    Backend::for_each_index(n_root, Count1{off_p, body_c}, exec);
-
-    Backend::inclusive_scan_inplace(off, 1, exec);
-
-    const Index total_i = Backend::read_back(off, n_root, exec);
-    const std::size_t total = static_cast<std::size_t>(total_i);
-
-    out.total_leaves = total;
-    out.values.resize(total);
-
-    T* values_p = Backend::raw_ptr(out.values);
-
-    const Body body_c2 = body_ref;
-
-    struct Fill1 {
-      const Index* off;
-      T* values;
-      Body body;
-
-      PORTABLE_INLINE_FUNCTION void operator()(std::size_t i) const {
-        const std::size_t base = static_cast<std::size_t>(off[i]);
-        RowFiller1DPtr<T, T*> row{values + base, 0};
-        body(i, row);
-      }
-    };
-
-    Backend::for_each_index(n_root, Fill1{off_p, values_p, body_c2}, exec);
-
-    out.root = typename out_t::root_view_t(values_p, total);
+    // Same rows as depth 2; the offsets are released on return.
+    auto rows = build_nd_impl<Backend, T, 2, Index>(n_root, body, exec);
+    out_t out;
+    out.values = std::move(rows.values);
+    out.n_root = rows.n_root;
+    out.total_leaves = rows.total_leaves;
     return out;
-
   } else {
-    // ND: one count+scan per depth to build offsets[1..DepthDims-1].
-    std::array<std::size_t, DepthDims + 1> n_nodes{};
-    for (auto& x : n_nodes) x = 0;
-    n_nodes[1] = n_root;
+    static_assert(std::is_invocable_v<const Body &, std::size_t, FillRow<T, DepthDims, 1, Index> &>,
+                  "ragged::build_nd: body must be invocable as body(size_t, row).");
+    out_t out;
+    out.n_root = n_root;
+    if (n_root == 0) return out;
+    require_fits<Index>(n_root);
 
-    std::size_t total_leaves = 0;
-    BuildDepth<Backend, T, DepthDims, Index, 1, Body, Exec>::run(
-      n_root, out.offsets, n_nodes, total_leaves, body_ref, exec
-    );
+    offsets_table<Index, DepthDims> off;
+    std::size_t n_nodes = n_root;
+    [&]<int... L>(std::integer_sequence<int, L...>) {
+      ((n_nodes = count_level<Backend, T, DepthDims, L + 1>(out.offsets[L + 1], off, n_nodes,
+                                                            n_root, body, exec)),
+       ...);
+    }(std::make_integer_sequence<int, DepthDims - 1>{});
 
-    out.total_leaves = total_leaves;
-    out.values.resize(total_leaves);
-
-    // Fill pass.
-    ptr_table<const Index*, DepthDims> off_ptrs{};
-    for (int d = 0; d < DepthDims; ++d) off_ptrs.p[d] = nullptr;
-    for (int d = 1; d <= DepthDims - 1; ++d) off_ptrs.p[d] = Backend::raw_ptr(out.offsets[d]);
-
-    T* values_p = Backend::raw_ptr(out.values);
-
-    const Body body_c = body_ref;
-
-    struct KernelFill {
-      ptr_table<const Index*, DepthDims> off;
-      T* values;
-      Body body;
-
-      PORTABLE_INLINE_FUNCTION void operator()(std::size_t i) const {
-        FillProxy<T, DepthDims, 1, Index, T*> row(off.data(), values, static_cast<Index>(i));
-        body(i, row);
-      }
-    };
-
-    Backend::for_each_index(n_root, KernelFill{off_ptrs, values_p, body_c}, exec);
-
-    out.root = typename out_t::root_view_t{off_ptrs, values_p, n_root};
+    out.total_leaves = n_nodes;
+    out.values.resize(n_nodes);
+    Backend::for_each_index(
+        n_root, FillKernel<T, DepthDims, Index, Body>{off, Backend::raw_ptr(out.values), body},
+        exec);
     return out;
   }
 }

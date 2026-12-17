@@ -60,9 +60,8 @@
 #define PORTABLE_FENCE(...) Kokkos::fence(__VA_ARGS__)
 #else
 #ifdef PORTABILITY_STRATEGY_CUDA
-// currently error out on cuda since its not implemented
-#error "CUDA portability strategy not yet implemented"
-#include "cuda.h"
+// CUDA portability strategy using raw CUDA and Thrust
+#include <cuda_runtime.h>
 #define PORTABLE_FUNCTION __host__ __device__
 #define PORTABLE_INLINE_FUNCTION __host__ __device__ inline
 #define PORTABLE_FORCEINLINE_FUNCTION __host__ __device__ POC_ALWAYS_INLINE
