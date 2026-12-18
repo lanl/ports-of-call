@@ -143,10 +143,11 @@ struct backend_std {
     return sum;
   }
 
-  // Used only when threaded (sequential backends run roots in a plain host loop).
+#ifdef _OPENMP
+  // Used only when threaded: sequential backends, including threaded without OpenMP, run
+  // roots in a plain host loop.
   template <class F, class Exec>
   static void for_each_index(const std::size_t n, const F &f, const Exec &) {
-#ifdef _OPENMP
     std::atomic<bool> failed = false;
     std::exception_ptr error;
 #pragma omp parallel for schedule(static)
@@ -161,11 +162,8 @@ struct backend_std {
       }
     }
     if (error) std::rethrow_exception(error);
-#else
-    for (std::size_t i = 0; i < n; ++i)
-      f(i);
-#endif
   }
+#endif
 };
 
 // The execution argument selects threading (ragged_std::threaded) or not (anything else).

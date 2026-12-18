@@ -28,9 +28,10 @@
 //   type) laid out like an existing array of depth >= 2, in a single fill pass that reuses its
 //   offsets: the shape is never recounted.
 //
-// The body runs once per offsets level to count (DepthDims - 1 times, at least once; for
-// build_multi, as many times as its deepest array needs) and once more to fill values, so it
-// must be deterministic and must obey:
+// The body runs once per ragged level to count (DepthDims - 1 times when no level is uniform,
+// once at depth 1, not at all when every level is uniform; for build_multi, as many times as
+// the array with the most ragged levels needs) and once more to fill values, so it must be
+// deterministic and must obey:
 //   * Make the same resize / emplace_back / push_back calls with the same sizes in every pass.
 //   * Sizes may only grow; shrinking a row with resize is not supported.
 //   * Fill a leaf row with push_back, or resize it before assigning through operator[].
@@ -139,8 +140,7 @@ using offsets_table = PortsOfCall::array<const Index *, Depth>;
 template <int... Levels>
 inline constexpr unsigned uniform_levels = ((1u << Levels) | ... | 0u);
 
-template <unsigned U, int d>
-inline constexpr bool is_uniform_level = ((U >> d) & 1u) != 0;
+constexpr bool is_uniform_level(const unsigned U, const int d) { return ((U >> d) & 1u) != 0; }
 
 // Per-level shape: offsets for ragged levels and, when there are uniform levels, their
 // widths. Entry d is valid for d = 1..Depth-1.
@@ -159,7 +159,7 @@ struct level_table<Index, Depth, 0u> {
 template <int d, class Index, int Depth, unsigned U>
 PORTABLE_FORCEINLINE_FUNCTION Index level_begin(const level_table<Index, Depth, U> &t,
                                                 const Index k) {
-  if constexpr (is_uniform_level<U, d>) {
+  if constexpr (is_uniform_level(U, d)) {
     return static_cast<Index>(k * t.width[d]);
   } else {
     return t.off[d][k];
@@ -269,7 +269,7 @@ struct RootView : level_table<Index, Depth, U> {
   }
   template <int d, class L>
   PORTABLE_FORCEINLINE_FUNCTION void set_level(const L level) {
-    if constexpr (is_uniform_level<U, d>) {
+    if constexpr (is_uniform_level(U, d)) {
       static_assert(std::is_integral_v<L>, "ragged::view: a uniform level takes its width");
       this->width[d] = static_cast<Index>(level);
     } else {
@@ -288,7 +288,7 @@ using view_t = std::conditional_t<Depth == 1, span<T>, RootView<T, Depth, Index,
 // Count pass proxy for level Target
 // ============================================================
 //
-// Cur <  Target: navigates through the finished offsets of levels < Target.
+// Cur <  Target: navigates through levels < Target (their finished offsets, or widths).
 // Cur == Target: counts this node's children (or values). The root row (Target == 1) is the
 //                only handle to its node, so it counts in a register and the kernel stores the
 //                result; deeper nodes may have several handles, so they count in memory
@@ -301,7 +301,7 @@ template <class T, int Depth, int Target, int Cur, class Index, unsigned U = 0>
 struct CountRow : level_table<Index, Depth, U> {
   static_assert(1 <= Target && Target < Depth);
   static_assert(1 <= Cur && Cur < Depth);
-  static_assert(!is_uniform_level<U, Target>);
+  static_assert(!is_uniform_level(U, Target));
   static constexpr bool is_fill_phase = false;
   static constexpr bool is_leaf = (Cur == Depth - 1);
   static constexpr bool counts_in_memory = (Cur == Target && Target > 1);
@@ -478,7 +478,7 @@ struct SeqCountRow {
 
 // Fill pass: writes into the exactly-sized values buffer. The debug checks catch bodies whose
 // fill pass would write past the counted total; per-row consistency with the count pass is
-// not checked (no per-row counts are kept), but build_nd_impl checks the total at the end.
+// not checked (no per-row counts are kept), but ArrayBuilder::result checks the total.
 template <class T>
 struct SeqFillRow {
   static constexpr bool is_fill_phase = true;
@@ -834,7 +834,7 @@ struct spec {
   }
   template <int... Levels, class... W>
   constexpr auto uniform(const W... w) const {
-    return with(uniform_t<Levels...>{{static_cast<std::size_t>(w)...}});
+    return with(::ragged_detail::uniform<Levels...>(w...));
   }
 };
 
@@ -860,7 +860,7 @@ struct ArrayBuilder {
   // Each ragged level is counted in its own pass, in level order; uniform levels need none.
   static constexpr int counted_level(int pass) {
     for (int d = 1; d < rows_depth; ++d)
-      if (!((U >> d) & 1u) && --pass == 0) return d;
+      if (!is_uniform_level(U, d) && --pass == 0) return d;
     return rows_depth;
   }
   static constexpr int n_count_passes = [] {
@@ -877,9 +877,8 @@ struct ArrayBuilder {
   using vec_t = typename Backend::template vector<V>;
 
   std::array<vec_t<Index>, rows_depth> offsets{};
-  std::array<Index, rows_depth> widths{};
   vec_t<T> values{};
-  level_table<Index, rows_depth, U> levels{};
+  level_table<Index, rows_depth, U> levels{}; // the offsets so far, and the uniform widths
   std::size_t n_nodes; // nodes on `level`; the number of leaves once level == rows_depth
   int level = 1;
   std::size_t pos = 0; // running position of the sequential depth-1 path
@@ -888,21 +887,23 @@ struct ArrayBuilder {
     require_fits<Index>(n_root);
     if constexpr (U != 0) {
       for (int d = 1; d < rows_depth; ++d) {
-        if (!((U >> d) & 1u)) continue;
+        if (!is_uniform_level(U, d)) continue;
         require_fits<Index>(s.width[d]);
-        widths[d] = static_cast<Index>(s.width[d]);
-        levels.width[d] = widths[d];
+        levels.width[d] = static_cast<Index>(s.width[d]);
       }
     }
   }
 
-  // Steps n_nodes down through uniform levels until it counts the nodes of level d.
+  // Steps n_nodes down through uniform levels until it counts the nodes of level d. Ragged
+  // levels are always counted before this is reached, so only uniform levels are crossed.
   void advance_to(const int d) {
-    for (; level < d; ++level) {
-      const std::size_t w = widths[level];
-      PORTABLE_ALWAYS_REQUIRE(w == 0 || n_nodes <= (std::numeric_limits<Index>::max)() / w,
-                              "ragged::build_nd: Index type is too narrow for this ragged array");
-      n_nodes *= w;
+    if constexpr (U != 0) {
+      for (; level < d; ++level) {
+        const std::size_t w = levels.width[level];
+        PORTABLE_ALWAYS_REQUIRE(w == 0 || n_nodes <= (std::numeric_limits<Index>::max)() / w,
+                                "ragged::build_nd: Index type is too narrow for this ragged array");
+        n_nodes *= w;
+      }
     }
   }
 
@@ -959,7 +960,9 @@ struct ArrayBuilder {
     out.values = std::move(values);
     if constexpr (depth >= 2) {
       out.offsets = std::move(offsets);
-      out.widths = widths;
+      if constexpr (U != 0)
+        for (int d = 1; d < depth; ++d)
+          out.widths[d] = levels.width[d];
     }
     return out;
   }
@@ -1046,13 +1049,9 @@ refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uni
   if (out.n_root == 0) return out;
 
   Backend::resize(out.values, out.total_leaves);
-  level_table<Index, DepthDims, Uniform> levels;
-  for (int d = 1; d < DepthDims; ++d) {
-    levels.off[d] = Backend::raw_ptr(out.offsets[d]);
-    if constexpr (Uniform != 0) levels.width[d] = out.widths[d];
-  }
+  // root() is a view, and a view is its level table (offsets and widths) plus the values.
   run_pass<Backend>(out.n_root, body, exec,
-                    FillSlot<V, DepthDims, Index, Uniform>{levels, Backend::raw_ptr(out.values)});
+                    FillSlot<V, DepthDims, Index, Uniform>{out.root(), out.values_ptr()});
   return out;
 }
 
@@ -1060,20 +1059,23 @@ refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uni
 // argument unless it is a spec.
 template <template <class> class BackendFor, class DefaultExec, class Body, class... Args>
 auto build_multi_from_args(const std::size_t n_root, const Body &body, const Args &...args) {
+  using args_t = std::tuple<std::remove_cvref_t<Args>...>;
   constexpr std::size_t n = sizeof...(Args);
+  constexpr bool has_exec = !is_spec_v<std::tuple_element_t<n - 1, args_t>>;
   const auto all = std::forward_as_tuple(args...);
-  using last_t = std::remove_cvref_t<std::tuple_element_t<n - 1, std::tuple<Args...>>>;
-  if constexpr (is_spec_v<last_t>) {
-    return build_multi_impl<BackendFor<DefaultExec>>(n_root, body, DefaultExec{}, args...);
-  } else {
-    return [&]<std::size_t... K>(std::index_sequence<K...>) {
-      static_assert((is_spec_v<std::remove_cvref_t<std::tuple_element_t<K, std::tuple<Args...>>>> &&
-                     ...),
-                    "ragged::build_multi: expected spec objects, then an optional exec");
-      return build_multi_impl<BackendFor<last_t>>(n_root, body, std::get<n - 1>(all),
-                                                  std::get<K>(all)...);
-    }(std::make_index_sequence<n - 1>{});
-  }
+  const auto exec = [&] {
+    if constexpr (has_exec) {
+      return std::get<n - 1>(all);
+    } else {
+      return DefaultExec{};
+    }
+  }();
+  return [&]<std::size_t... K>(std::index_sequence<K...>) {
+    static_assert((is_spec_v<std::tuple_element_t<K, args_t>> && ...),
+                  "ragged::build_multi: expected spec objects, then an optional exec");
+    return build_multi_impl<BackendFor<std::remove_cvref_t<decltype(exec)>>>(
+        n_root, body, exec, std::get<K>(all)...);
+  }(std::make_index_sequence<has_exec ? n - 1 : n>{});
 }
 
 } // namespace ragged_detail
