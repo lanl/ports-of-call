@@ -24,6 +24,10 @@
 //   emplace_back, up to the width; reading back, every row has size() == width, and entries
 //   the body did not write are uninitialized.
 //
+//   refill_like<V>(existing, body [, exec]) fills new values of type V (default: the same
+//   type) laid out like an existing array of depth >= 2, in a single fill pass that reuses its
+//   offsets: the shape is never recounted.
+//
 // The body runs once per offsets level to count (DepthDims - 1 times, at least once; for
 // build_multi, as many times as its deepest array needs) and once more to fill values, so it
 // must be deterministic and must obey:
@@ -1021,6 +1025,37 @@ typename ArrayBuilder<Backend, Spec>::out_t build_nd_impl(const std::size_t n_ro
   return std::get<0>(build_multi_impl<Backend>(n_root, body, exec, s));
 }
 
+// Fill-only build over an existing array's shape: runs body(i, row) once per root, in a single
+// fill pass, into new values of type V laid out like `like`. The result shares like's offsets
+// where container copies share storage (std and Kokkos backends; the Thrust backend copies
+// them). Rows may hold fewer entries than like's rows, never more; the rest stay uninitialized.
+template <class V, class Backend, class T, int DepthDims, class Index, unsigned Uniform,
+          class Body, class Exec>
+ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Uniform>
+refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uniform> &like,
+                 const Body &body, Exec exec) {
+  static_assert(DepthDims >= 2, "ragged::refill_like: a depth-1 array keeps no row boundaries");
+  static_assert(
+      std::is_invocable_v<const Body &, std::size_t, FillRow<V, DepthDims, 1, Index, Uniform> &>,
+      "ragged::refill_like: body must be invocable as body(size_t, row).");
+  ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Uniform> out;
+  out.n_root = like.n_root;
+  out.total_leaves = like.total_leaves;
+  out.offsets = like.offsets;
+  out.widths = like.widths;
+  if (out.n_root == 0) return out;
+
+  Backend::resize(out.values, out.total_leaves);
+  level_table<Index, DepthDims, Uniform> levels;
+  for (int d = 1; d < DepthDims; ++d) {
+    levels.off[d] = Backend::raw_ptr(out.offsets[d]);
+    if constexpr (Uniform != 0) levels.width[d] = out.widths[d];
+  }
+  run_pass<Backend>(out.n_root, body, exec,
+                    FillSlot<V, DepthDims, Index, Uniform>{levels, Backend::raw_ptr(out.values)});
+  return out;
+}
+
 // build_multi(n_root, body, spec_objects... [, exec]): the trailing argument is the execution
 // argument unless it is a spec.
 template <template <class> class BackendFor, class DefaultExec, class Body, class... Args>
@@ -1044,7 +1079,7 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
 } // namespace ragged_detail
 
 // Public names of a backend namespace: span, view, offsets_from_counts, only_fill, is_fill_v,
-// ContiguousRagged, build_nd, uniform_levels, uniform, spec and build_multi.
+// ContiguousRagged, build_nd, uniform_levels, uniform, spec, build_multi and refill_like.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
@@ -1105,4 +1140,15 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
                    const Rest &...rest) {                                                      \
     return ::ragged_detail::build_multi_from_args<detail::backend_for, detail::default_exec>(  \
         n_root, body, first, rest...);                                                         \
+  }                                                                                            \
+                                                                                               \
+  template <class V = void, class Backend, class T, int DepthDims, class Index,                \
+            unsigned Uniform, class Body, class Exec = detail::default_exec>                   \
+  auto refill_like(                                                                            \
+      const ::ragged_detail::ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uniform> &like, \
+      const Body &body, const Exec &exec = Exec{}) {                                           \
+    static_assert(std::is_same_v<Backend, detail::backend_for<Exec>>,                          \
+                  "ragged::refill_like: pass the execution argument the array was built with"); \
+    return ::ragged_detail::refill_like_impl<std::conditional_t<std::is_void_v<V>, T, V>>(     \
+        like, body, exec);                                                                     \
   }

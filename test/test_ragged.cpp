@@ -967,3 +967,99 @@ TEST_CASE("ragged uniform levels need no count pass", "[ragged][uniform]") {
   REQUIRE(tree.total_leaves == rows.total_leaves * 2);
 }
 #endif
+
+TEST_CASE("ragged refill_like fills new values over an existing shape", "[ragged][refill]") {
+  constexpr std::size_t n_root = 31;
+  auto shape = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      auto child = row.emplace_back();
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        child.push_back([&] { return val(i, j, k); });
+    }
+  });
+
+  SECTION("same type, resize + operator[]") {
+    auto again = ragged::refill_like(shape, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        child.resize(n_b(i, j));
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child[k] = val(i, j, k);
+      }
+    });
+    static_assert(std::is_same_v<decltype(again), decltype(shape)>);
+    check_depth3(again, n_root);
+    REQUIRE(again.values_ptr() != shape.values_ptr());
+#ifndef PORTABILITY_STRATEGY_CUDA
+    // The shape is shared, not copied (the Thrust backend copies it).
+    REQUIRE(again.offsets_ptr(1) == shape.offsets_ptr(1));
+    REQUIRE(again.offsets_ptr(2) == shape.offsets_ptr(2));
+#endif
+  }
+
+  SECTION("another value type") {
+    auto twice = ragged::refill_like<float>(shape, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row.emplace_back();
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child.push_back([&] { return float(2 * k + j); });
+      }
+    });
+    static_assert(std::is_same_v<decltype(twice), ragged::ContiguousRagged<float, 3>>);
+    REQUIRE(twice.total_leaves == shape.total_leaves);
+    std::vector<float> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          expected.push_back(float(2 * k + j));
+    REQUIRE(to_host(twice.values_ptr(), twice.total_leaves) == expected);
+  }
+
+  SECTION("uniform shape") {
+    auto grid = ragged::build_nd<double, 2>(n_root, ragged::uniform<1>(3),
+                                            PORTABLE_LAMBDA(std::size_t, auto &) {});
+    auto filled = ragged::refill_like(grid, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < 3; ++j)
+        row.push_back(val(i, j));
+    });
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      for (std::size_t j = 0; j < 3; ++j)
+        expected.push_back(val(i, j));
+    REQUIRE(to_host(filled.values_ptr(), filled.total_leaves) == expected);
+  }
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged refill_like runs the body once per root", "[ragged][refill]") {
+  constexpr std::size_t n_root = 13;
+  auto shape = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    row.resize(n_a(i));
+  });
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  auto filled = ragged::refill_like(shape, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    ++*pcalls;
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      row.push_back(val(i, j));
+  });
+  REQUIRE(calls == n_root);
+  check_depth2(filled, n_root);
+}
+#endif
+
+#if defined(PORTABILITY_STRATEGY_KOKKOS) && defined(KOKKOS_ENABLE_SERIAL)
+TEST_CASE("ragged refill_like with a host-only body on Kokkos::Serial", "[ragged][refill]") {
+  constexpr std::size_t n_root = 13;
+  auto shape = ragged::build_nd<double, 2>(
+      n_root, [](std::size_t i, auto &row) { row.resize(n_a(i)); }, Kokkos::Serial{});
+  auto filled = ragged::refill_like(
+      shape,
+      [](std::size_t i, auto &row) {
+        for (std::size_t j = 0; j < n_a(i); ++j)
+          row.push_back(val(i, j));
+      },
+      Kokkos::Serial{});
+  check_depth2(filled, n_root);
+}
+#endif
