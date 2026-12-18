@@ -611,3 +611,80 @@ TEST_CASE("ragged leaf_span writes fill rows directly", "[ragged]") {
     check_depth3(rag, n_root);
   }
 }
+
+// A value type that can be constructed from any callable: push_back(lambda) must store the
+// lambda as a value, not call it.
+struct FromAnything {
+  double v = 0;
+  FromAnything() = default;
+  template <class F>
+  PORTABLE_INLINE_FUNCTION FromAnything(const F &) : v(-1) {}
+};
+constexpr auto make_two = [] { return 2.0; };
+static_assert(ragged_detail::fill_callable<decltype(make_two), double>);
+static_assert(ragged_detail::fill_callable<decltype(make_two) &, float>);
+static_assert(!ragged_detail::fill_callable<double, double>);
+static_assert(!ragged_detail::fill_callable<decltype(make_two), FromAnything>);
+
+TEST_CASE("ragged push_back(f) calls f in the fill pass only", "[ragged]") {
+  constexpr std::size_t n_root = 29;
+  SECTION("depth 1") {
+    auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back([&] { return val(i, j); });
+    });
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected_rows(n_root));
+  }
+  SECTION("depth 2") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      for (std::size_t j = 0; j < n_a(i); ++j)
+        row.push_back([&] { return val(i, j); });
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("depth 3 alongside depth 2 in build_multi") {
+    auto [tree, rows] = ragged::build_multi<ragged::spec<double, 3>, ragged::spec<double, 2>>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rr) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = rt.emplace_back();
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child.push_back([&] { return val(i, j, k); });
+            rr.push_back([&] { return val(i, j); });
+          }
+        });
+    check_depth3(tree, n_root);
+    check_depth2(rows, n_root);
+  }
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged push_back(f) call counts and value types", "[ragged]") {
+  constexpr std::size_t n_root = 17;
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  auto [tree, flat] = ragged::build_multi<ragged::spec<double, 3>, ragged::spec<double, 1>>(
+      n_root, PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rf) {
+        for (std::size_t j = 0; j < n_a(i); ++j) {
+          auto child = rt.emplace_back();
+          for (std::size_t k = 0; k < n_b(i, j); ++k)
+            child.push_back([&] {
+              ++*pcalls;
+              return val(i, j, k);
+            });
+        }
+        if (keep(i, 60)) rf.push_back([&] {
+          ++*pcalls;
+          return val(i, 1);
+        });
+      });
+  REQUIRE(calls == tree.total_leaves + flat.total_leaves);
+
+  // A value type constructible from a callable stores the callable rather than calling it.
+  auto held = ragged::build_nd<FromAnything, 2>(3, PORTABLE_LAMBDA(std::size_t, auto &row) {
+    row.push_back([] { return FromAnything{}; });
+  });
+  REQUIRE(held.total_leaves == 3);
+  for (std::size_t k = 0; k < 3; ++k)
+    REQUIRE(held.values_ptr()[k].v == -1);
+}
+#endif

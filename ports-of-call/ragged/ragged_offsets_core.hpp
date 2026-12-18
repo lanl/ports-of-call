@@ -23,8 +23,9 @@
 //   * Sizes may only grow; shrinking a row with resize is not supported.
 //   * Fill a leaf row with push_back, or resize it before assigning through operator[].
 //     (Debug builds of the sequential depth-1 path reject indexing past a row's current size.)
-//   * Element values are only meaningful in the fill pass. Wrap expensive value computations
-//     in only_fill(row, f): f is not called in count passes.
+//   * Element values are only meaningful in the fill pass. Pass a leaf row a callable,
+//     row.push_back(f), or wrap the value as only_fill(row, f): either way f is called only in
+//     the fill pass. push_back(f) applies when f() converts to T and f itself does not.
 //   * To write a leaf row directly, use leaf_span() (or data()) after resizing it, in the fill
 //     pass only: count-pass rows have no storage, so guard the code with
 //     `if constexpr (is_fill_v<decltype(row)>)`.
@@ -100,6 +101,13 @@ PORTABLE_FORCEINLINE_FUNCTION auto only_fill(const Row &, F &&f) {
 // both `if constexpr (is_fill(row))` and `if constexpr (row.is_fill_phase)`.
 template <class Row>
 inline constexpr bool is_fill_v = std::remove_cvref_t<Row>::is_fill_phase;
+
+// push_back(f) calls f() in the fill pass only. A callable that itself converts to T is stored
+// as a value instead, so push_back(t) keeps its meaning when T is constructible from a lambda.
+template <class F, class T>
+concept fill_callable = std::is_invocable_v<F &> &&
+                        std::is_convertible_v<std::invoke_result_t<F &>, T> &&
+                        !std::is_convertible_v<F, T>;
 
 // Count-pass stand-in for a leaf element: swallows assignments.
 struct NoOpElem {
@@ -233,6 +241,12 @@ struct CountRow {
   {
     grow();
   }
+  template <fill_callable<T> F>
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(F &&)
+    requires(is_leaf)
+  {
+    grow();
+  }
 
  private:
   PORTABLE_FORCEINLINE_FUNCTION void grow() {
@@ -298,6 +312,12 @@ struct FillRow : NodeView<T, Depth, Cur, Index> {
     PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: push_back exceeds counted size");
     this->values[this->b + cursor++] = v;
   }
+  template <fill_callable<T> F>
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(F &&f)
+    requires(is_leaf)
+  {
+    push_back(static_cast<T>(f()));
+  }
 };
 
 // ============================================================
@@ -342,6 +362,10 @@ struct SeqCountRow {
   POC_ALWAYS_INLINE void resize(const std::size_t n) { pos = b + n; }
   POC_ALWAYS_INLINE NoOpElem operator[](std::size_t) const { return {}; }
   POC_ALWAYS_INLINE void push_back(const T &) { ++pos; }
+  template <fill_callable<T> F>
+  POC_ALWAYS_INLINE void push_back(F &&) {
+    ++pos;
+  }
 };
 
 // Fill pass: writes into the exactly-sized values buffer. The debug checks catch bodies whose
@@ -375,6 +399,10 @@ struct SeqFillRow {
   POC_ALWAYS_INLINE void push_back(const T &v) {
     PORTABLE_REQUIRE(pos < total, "ragged::build_nd: push_back exceeds counted size");
     values[pos++] = v;
+  }
+  template <fill_callable<T> F>
+  POC_ALWAYS_INLINE void push_back(F &&f) {
+    push_back(static_cast<T>(f()));
   }
 
   // The row's current size: call after resizing it to its final size.
@@ -418,6 +446,10 @@ struct InertRow {
     return InertRow<T, Depth, Cur + 1>();
   }
   PORTABLE_FORCEINLINE_FUNCTION void push_back(const T &)
+    requires(is_leaf)
+  {}
+  template <fill_callable<T> F>
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(F &&)
     requires(is_leaf)
   {}
 };
