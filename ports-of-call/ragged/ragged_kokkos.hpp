@@ -8,6 +8,7 @@
 //   * ragged_kokkos::only_fill(row, lambda)
 //   * ragged_kokkos::is_fill_v<decltype(row)>
 //   * ragged_kokkos::span<T>
+//   * ragged_kokkos::view<T,DepthDims,Index>, ragged_kokkos::offsets_from_counts(counts, n, out)
 //   * ragged_kokkos::ContiguousRagged<T,DepthDims,Index,ExecSpace>
 //
 // The fill pass is asynchronous on `exec`: fence it (exec.fence() or PORTABLE_FENCE()) before

@@ -166,11 +166,36 @@ struct NodeView {
   }
 };
 
+// Root of a ragged array, and the public ragged::view for Depth >= 2: a non-owning view over
+// a values pointer and one prefix-offsets array per level. It never allocates or frees, must
+// not outlive the buffers it points at, and is trivially copyable, so it can be passed into
+// kernels (copying it copies pointers). Index may be signed, e.g. int offsets from host codes.
 template <class E, int Depth, class Index>
 struct RootView {
+  static_assert(Depth >= 2);
+  static_assert(std::is_integral_v<Index>, "Index must be an integral type.");
+
   offsets_table<Index, Depth> off{};
   E *values = nullptr;
   std::size_t n_root = 0;
+
+  RootView() = default;
+  // values: every leaf, rows back to back. offsets: for each level d = 1..Depth-1, the
+  // n_d + 1 prefix offsets of its nodes (first entry 0, n_1 = n_root): node k of level d owns
+  // [offsets_d[k], offsets_d[k + 1]) of the next level, or of values at the last level.
+  template <class... Offsets>
+    requires(sizeof...(Offsets) == Depth - 1 &&
+             (std::is_convertible_v<Offsets, const Index *> && ...))
+  PORTABLE_FORCEINLINE_FUNCTION RootView(E *v, const std::size_t n, const Offsets... offsets)
+      : values(v), n_root(n) {
+    int d = 1;
+    ((off[d++] = offsets), ...);
+  }
+  // A view of T converts to a view of const T.
+  template <class U>
+    requires(std::is_same_v<E, const U>)
+  PORTABLE_FORCEINLINE_FUNCTION RootView(const RootView<U, Depth, Index> &o)
+      : off(o.off), values(o.values), n_root(o.n_root) {}
 
   PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return n_root; }
   PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
@@ -180,6 +205,10 @@ struct RootView {
     return NodeView<E, Depth, 1, Index>(off, values, static_cast<Index>(i));
   }
 };
+
+// The public ragged::view: std::span over the values at Depth 1, RootView otherwise.
+template <class T, int Depth, class Index>
+using view_t = std::conditional_t<Depth == 1, span<T>, RootView<T, Depth, Index>>;
 
 // ============================================================
 // Count pass proxy for level Target
@@ -607,10 +636,10 @@ struct ContiguousRaggedOffsets {
   std::size_t n_root = 0;
   std::size_t total_leaves = 0;
 
-  // Lightweight view, cheap to copy into kernels: span<T> of all values for DepthDims == 1,
-  // otherwise root[i][j]...[k]. Views alias this container's storage.
-  auto root() { return make_root<T>(*this); }
-  auto root() const { return make_root<const T>(*this); }
+  // The public view (view_t), cheap to copy into kernels: span<T> of all values for
+  // DepthDims == 1, otherwise root[i][j]...[k]. Views alias this container's storage.
+  view_t<T, DepthDims, Index> root() { return make_root<T>(*this); }
+  view_t<const T, DepthDims, Index> root() const { return make_root<const T>(*this); }
 
   // Raw pointers to the owned allocations, the same on every backend (device memory on GPU
   // backends). Non-owning: valid until this container is destroyed or reassigned.
@@ -658,6 +687,20 @@ template <class Index>
 inline void require_fits(const std::size_t n) {
   PORTABLE_ALWAYS_REQUIRE(n <= static_cast<std::size_t>((std::numeric_limits<Index>::max)()),
                           "ragged::build_nd: Index type is too narrow for this ragged array");
+}
+
+// Host-side helper for views over data that only has per-row counts: writes the n + 1 prefix
+// offsets out[0] = 0, out[i + 1] = out[i] + counts[i] (host memory) and returns the total.
+template <class Count, class Index>
+std::size_t offsets_from_counts(const Count *counts, const std::size_t n, Index *out) {
+  std::size_t total = 0;
+  out[0] = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    total += static_cast<std::size_t>(counts[i]);
+    require_fits<Index>(total);
+    out[i + 1] = static_cast<Index>(total);
+  }
+  return total;
 }
 
 // One array of a build_multi call: element type, depth and index type, as in build_nd.
@@ -808,13 +851,17 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
 
 } // namespace ragged_detail
 
-// Public names of a backend namespace: span, only_fill, is_fill_v, ContiguousRagged, build_nd,
-// spec and build_multi.
+// Public names of a backend namespace: span, view, offsets_from_counts, only_fill, is_fill_v,
+// ContiguousRagged, build_nd, spec and build_multi.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
   template <class T>                                                                           \
   using span = ::ragged_detail::span<T>;                                                       \
+                                                                                               \
+  template <class T, int DepthDims, class Index = std::size_t>                                 \
+  using view = ::ragged_detail::view_t<T, DepthDims, Index>;                                   \
+  using ::ragged_detail::offsets_from_counts;                                                  \
                                                                                                \
   using ::ragged_detail::only_fill;                                                            \
   using ::ragged_detail::is_fill_v;                                                            \

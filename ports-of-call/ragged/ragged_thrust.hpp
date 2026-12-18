@@ -8,6 +8,7 @@
 //   * ragged_thrust::only_fill(row, lambda)
 //   * ragged_thrust::is_fill_v<decltype(row)>
 //   * ragged_thrust::span<T>
+//   * ragged_thrust::view<T,DepthDims,Index>, ragged_thrust::offsets_from_counts(counts, n, out)
 //   * ragged_thrust::ContiguousRagged<T,DepthDims,Index>
 //
 // The fill pass is asynchronous on `stream`: synchronize it (cudaStreamSynchronize, or

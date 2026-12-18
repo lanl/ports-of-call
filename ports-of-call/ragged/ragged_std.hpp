@@ -8,6 +8,7 @@
 //   * ragged_std::only_fill(row, lambda)
 //   * ragged_std::is_fill_v<decltype(row)>
 //   * ragged_std::span<T>
+//   * ragged_std::view<T,DepthDims,Index>, ragged_std::offsets_from_counts(counts, n, out)
 //   * ragged_std::ContiguousRagged<T,DepthDims,Index>
 
 #include "ragged_offsets_core.hpp"

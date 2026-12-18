@@ -16,6 +16,8 @@
 //   * ragged::only_fill(row, lambda)
 //   * ragged::is_fill_v<decltype(row)>
 //   * ragged::span<T>
+//   * ragged::view<T,DepthDims,Index>: non-owning view over caller buffers, the type root()
+//     returns (std::span at DepthDims == 1); ragged::offsets_from_counts(counts, n, out)
 // See ragged/ragged_offsets_core.hpp for the body contract.
 
 #include <ports-of-call/portability.hpp>

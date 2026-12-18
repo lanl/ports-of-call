@@ -688,3 +688,91 @@ TEST_CASE("ragged push_back(f) call counts and value types", "[ragged]") {
     REQUIRE(held.values_ptr()[k].v == -1);
 }
 #endif
+
+// Generic read-side code: accepts an owned array's root() or a view over caller buffers.
+template <class View>
+double sum_depth3(const View &v) {
+  double s = 0;
+  for (std::size_t i = 0; i < v.size(); ++i)
+    for (std::size_t j = 0; j < v[i].size(); ++j)
+      for (const double x : v[i][j].leaf_span())
+        s += x;
+  return s;
+}
+
+TEST_CASE("ragged view over caller buffers", "[ragged][view]") {
+  static_assert(std::is_same_v<ragged::view<double, 1>, ragged::span<double>>);
+  static_assert(std::is_trivially_copyable_v<ragged::view<const double, 3, int>>);
+
+  SECTION("root() returns the public view type") {
+    auto rag = ragged::build_nd<double, 3>(5, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        for (std::size_t k = 0; k < n_b(i, j); ++k)
+          child.push_back([&] { return val(i, j, k); });
+      }
+    });
+    const auto &crag = rag;
+    static_assert(std::is_same_v<decltype(rag.root()), ragged::view<double, 3>>);
+    static_assert(std::is_same_v<decltype(crag.root()), ragged::view<const double, 3>>);
+
+    // A view rebuilt from the container's pointers matches root(), on host and in kernels.
+    const ragged::view<const double, 3> v(crag.values_ptr(), rag.n_root, crag.offsets_ptr(1),
+                                          crag.offsets_ptr(2));
+    REQUIRE(v.values == crag.root().values);
+    REQUIRE(v.off[1] == crag.root().off[1]);
+    REQUIRE(v.off[2] == crag.root().off[2]);
+    const ragged::view<const double, 3> from_mutable = rag.root();
+    REQUIRE(from_mutable.values == v.values);
+    int nfail = 0;
+    portableReduce(
+        "ragged view kernel", 0, int(rag.n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          if (v[i].size() != n_a(i)) ++fail;
+          for (std::size_t j = 0; j < v[i].size(); ++j) {
+            if (v[i][j].size() != n_b(i, j)) ++fail;
+            for (std::size_t k = 0; k < v[i][j].size(); ++k)
+              if (v[i][j][k] != val(i, j, k)) ++fail;
+          }
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+  }
+
+  SECTION("host data: int offsets from counts, read and filled in place") {
+    // 4 roots with 2, 0, 3, 1 children; each child k of root i has (i + k) % 3 leaves.
+    const std::vector<int> per_root{2, 0, 3, 1};
+    std::vector<int> off1(per_root.size() + 1);
+    const std::size_t n_children =
+        ragged::offsets_from_counts(per_root.data(), per_root.size(), off1.data());
+    REQUIRE(n_children == 6);
+    REQUIRE(off1 == std::vector<int>{0, 2, 2, 5, 6});
+    std::vector<int> per_child;
+    for (std::size_t i = 0; i < per_root.size(); ++i)
+      for (int k = 0; k < per_root[i]; ++k)
+        per_child.push_back(int(i + k) % 3);
+    std::vector<int> off2(per_child.size() + 1);
+    const std::size_t n_leaves =
+        ragged::offsets_from_counts(per_child.data(), per_child.size(), off2.data());
+    std::vector<double> values(n_leaves);
+
+    ragged::view<double, 3, int> w(values.data(), per_root.size(), off1.data(), off2.data());
+    REQUIRE(w.size() == 4);
+    double expected = 0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      REQUIRE(w[i].size() == std::size_t(per_root[i]));
+      for (std::size_t j = 0; j < w[i].size(); ++j) {
+        REQUIRE(w[i][j].size() == std::size_t(int(i + j) % 3));
+        for (std::size_t k = 0; k < w[i][j].size(); ++k) {
+          w[i][j][k] = val(i, j, k);
+          expected += val(i, j, k);
+        }
+      }
+    }
+    const ragged::view<const double, 3, int> r = w;
+    REQUIRE(r[2][1].data() == values.data() + off2[off1[2] + 1]);
+    REQUIRE(sum_depth3(r) == expected);
+  }
+}
