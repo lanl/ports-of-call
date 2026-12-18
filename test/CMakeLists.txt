@@ -70,6 +70,11 @@ elseif (PORTS_OF_CALL_TEST_PORTABILITY_STRATEGY STREQUAL "Cuda")
   target_compile_definitions(portsofcall_iface INTERFACE PORTABILITY_STRATEGY_CUDA)
 else()
   target_compile_definitions(portsofcall_iface INTERFACE PORTABILITY_STRATEGY_NONE)
+  # Optional: with OpenMP, the std ragged backend's opt-in threaded execution runs threaded.
+  find_package(OpenMP QUIET COMPONENTS CXX)
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(portsofcall_iface INTERFACE OpenMP::OpenMP_CXX)
+  endif()
 endif()
 
 if(NOT PORTS_OF_CALL_SILENCE_WARNINGS)

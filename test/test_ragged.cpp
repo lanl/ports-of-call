@@ -19,8 +19,10 @@
 #include <ports-of-call/portability.hpp>
 #include <ports-of-call/ragged.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -1061,5 +1063,97 @@ TEST_CASE("ragged refill_like with a host-only body on Kokkos::Serial", "[ragged
       },
       Kokkos::Serial{});
   check_depth2(filled, n_root);
+}
+#endif
+
+#ifdef PORTABILITY_STRATEGY_NONE
+// ragged::threaded runs on OpenMP threads when compiled with OpenMP, sequentially otherwise;
+// either way it builds the same arrays.
+TEST_CASE("ragged threaded std execution", "[ragged][threaded]") {
+  constexpr std::size_t n_root = 100003; // large enough to split across threads
+  static_assert(!std::is_same_v<ragged::ContiguousRagged<double, 2, std::size_t, ragged::threaded>,
+                                ragged::ContiguousRagged<double, 2>>);
+#ifdef _OPENMP
+  static_assert(
+      !ragged_detail::is_sequential_v<ragged::detail::backend_for<ragged::threaded>>);
+#endif
+  std::vector<double> flat_expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    if (keep(i, 60)) flat_expected.push_back(val(i, 1));
+
+  SECTION("build_nd at depths 1, 2 and 3") {
+    auto flat = ragged::build_nd<double, 1>(
+        n_root,
+        [](std::size_t i, auto &row) {
+          if (keep(i, 60)) row.push_back([&] { return val(i, 1); });
+        },
+        ragged::threaded{});
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == flat_expected);
+    auto rows = ragged::build_nd<double, 2>(
+        n_root,
+        [](std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            row.push_back([&] { return val(i, j); });
+        },
+        ragged::threaded{});
+    check_depth2(rows, n_root);
+    auto tree = ragged::build_nd<double, 3>(
+        n_root,
+        [](std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row.emplace_back();
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child.push_back([&] { return val(i, j, k); });
+          }
+        },
+        ragged::threaded{});
+    check_depth3(tree, n_root);
+    auto again = ragged::refill_like(
+        tree,
+        [](std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row.emplace_back();
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child.push_back(val(i, j, k));
+          }
+        },
+        ragged::threaded{});
+    check_depth3(again, n_root);
+  }
+
+  SECTION("build_multi, uniform levels and only_fill counts") {
+    std::atomic<std::size_t> fills = 0;
+    std::atomic<std::size_t> *pfills = &fills;
+    auto [tree, flat] = ragged::build_multi(
+        n_root,
+        [=](std::size_t i, auto &rt, auto &rf) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = rt.emplace_back();
+            for (std::size_t k = 0; k < 2; ++k)
+              child.push_back([&] {
+                ++*pfills;
+                return val(i, j, k);
+              });
+          }
+          if (keep(i, 60)) rf.push_back([&] {
+            ++*pfills;
+            return val(i, 1);
+          });
+        },
+        ragged::spec<double, 3>{}.uniform<2>(2), ragged::spec<double, 1>{}, ragged::threaded{});
+    REQUIRE(fills == tree.total_leaves + flat.total_leaves);
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == flat_expected);
+  }
+
+  SECTION("an exception in the body reaches the caller") {
+    const auto throwing = [](std::size_t i, auto &row) {
+      if (i == n_root / 2) throw std::runtime_error("ragged test: body failed");
+      row.resize(n_a(i));
+    };
+    REQUIRE_THROWS_AS((ragged::build_nd<double, 2>(n_root, throwing, ragged::threaded{})),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS((ragged::build_nd<double, 1>(n_root, throwing, ragged::threaded{})),
+                      std::runtime_error);
+  }
 }
 #endif

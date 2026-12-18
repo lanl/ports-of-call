@@ -12,15 +12,32 @@
 //   * ragged_std::span<T>
 //   * ragged_std::view<T,DepthDims,Index>, ragged_std::offsets_from_counts(counts, n, out)
 //   * ragged_std::ContiguousRagged<T,DepthDims,Index>
+//   * ragged_std::threaded: opt-in execution argument that runs the passes on OpenMP threads
+//
+// Roots run in order on one thread by default. Passing ragged_std::threaded{} as the execution
+// argument runs them on OpenMP threads when compiled with OpenMP (bodies must then be safe to
+// run concurrently, and depth 1 keeps temporary offsets like the other parallel backends);
+// without OpenMP it runs sequentially. An exception thrown by a body on a worker thread stops
+// the remaining roots and is rethrown on the calling thread.
 
 #include "ragged_offsets_core.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace ragged_std {
+
+// Opt-in execution argument: run on OpenMP threads (sequentially without OpenMP).
+struct threaded {};
 
 namespace detail {
 
@@ -63,8 +80,13 @@ class host_buffer {
   std::size_t n_ = 0;
 };
 
+template <bool Threaded>
 struct backend_std {
+#ifdef _OPENMP
+  static constexpr bool sequential = !Threaded;
+#else
   static constexpr bool sequential = true;
+#endif
 
   template <class U>
   using vector = host_buffer<U>;
@@ -79,21 +101,76 @@ struct backend_std {
     return v.data();
   }
 
+  // Sums in size_t, so the total is exact even if it overflows Index.
   template <class Vec, class Exec>
   static std::size_t inclusive_scan(Vec &v, const Exec &) {
-    std::size_t sum = 0;
+    using I = typename Vec::value_type;
     auto *p = v.data();
-    for (std::size_t i = 0; i < v.size(); ++i) {
+    const std::size_t n = v.size();
+#ifdef _OPENMP
+    if constexpr (Threaded) {
+      // Two passes over one contiguous chunk per thread: chunk sums, then the scan of each
+      // chunk starting from the sum of the chunks before it.
+      std::vector<std::size_t> part;
+#pragma omp parallel
+      {
+        const std::size_t nt = omp_get_num_threads(), t = omp_get_thread_num();
+        const std::size_t lo = n * t / nt, hi = n * (t + 1) / nt;
+#pragma omp single
+        part.assign(nt + 1, 0);
+        std::size_t sum = 0;
+        for (std::size_t i = lo; i < hi; ++i)
+          sum += p[i];
+        part[t + 1] = sum;
+#pragma omp barrier
+#pragma omp single
+        for (std::size_t k = 0; k < nt; ++k)
+          part[k + 1] += part[k];
+        sum = part[t];
+        for (std::size_t i = lo; i < hi; ++i) {
+          sum += p[i];
+          p[i] = static_cast<I>(sum);
+        }
+      }
+      return part.back();
+    }
+#endif
+    std::size_t sum = 0;
+    for (std::size_t i = 0; i < n; ++i) {
       sum += p[i];
-      p[i] = static_cast<typename Vec::value_type>(sum);
+      p[i] = static_cast<I>(sum);
     }
     return sum;
   }
+
+  // Used only when threaded (sequential backends run roots in a plain host loop).
+  template <class F, class Exec>
+  static void for_each_index(const std::size_t n, const F &f, const Exec &) {
+#ifdef _OPENMP
+    std::atomic<bool> failed = false;
+    std::exception_ptr error;
+#pragma omp parallel for schedule(static)
+    for (std::size_t i = 0; i < n; ++i) {
+      if (failed.load(std::memory_order_relaxed)) continue;
+      try {
+        f(i);
+      } catch (...) {
+#pragma omp critical(ragged_std_error)
+        if (!error) error = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+    if (error) std::rethrow_exception(error);
+#else
+    for (std::size_t i = 0; i < n; ++i)
+      f(i);
+#endif
+  }
 };
 
-// The execution argument is accepted for call-site uniformity across backends and ignored.
-template <class>
-using backend_for = backend_std;
+// The execution argument selects threading (ragged_std::threaded) or not (anything else).
+template <class Exec>
+using backend_for = backend_std<std::is_same_v<Exec, threaded>>;
 using default_exec = dummy_exec;
 
 } // namespace detail
