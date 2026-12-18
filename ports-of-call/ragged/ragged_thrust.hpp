@@ -4,6 +4,7 @@
 // Minimal Thrust backend for ragged_offsets_core.hpp.
 // Exposes only:
 //   * ragged_thrust::build_nd<T,DepthDims,Index,Stream>(n_root, body [, stream])
+//   * ragged_thrust::build_multi<ragged_thrust::spec<T,DepthDims,Index>...>(n_root, body [, stream])
 //   * ragged_thrust::only_fill(row, lambda)
 //   * ragged_thrust::span<T>
 //   * ragged_thrust::ContiguousRagged<T,DepthDims,Index>

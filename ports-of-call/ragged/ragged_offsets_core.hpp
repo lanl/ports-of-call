@@ -12,8 +12,13 @@
 //   DepthDims >= 2 keeps levels 1..DepthDims-1 of offsets; DepthDims == 1 builds the same
 //   rows as DepthDims == 2 but keeps only the concatenated values (ordered compaction).
 //
-// The body runs once per offsets level to count (DepthDims - 1 times, at least once) and
-// once more to fill values, so it must be deterministic and must obey:
+//   build_multi<spec<T, DepthDims, Index>...>(n_root, body [, exec]) builds several arrays from
+//   one body(i, row_0, ..., row_{N-1}), one row per spec, and returns a std::tuple of them
+//   (structured bindings work). Each row follows the rules below for its own array.
+//
+// The body runs once per offsets level to count (DepthDims - 1 times, at least once; for
+// build_multi, as many times as its deepest array needs) and once more to fill values, so it
+// must be deterministic and must obey:
 //   * Make the same resize / emplace_back / push_back calls with the same sizes in every pass.
 //   * Sizes may only grow; shrinking a row with resize is not supported.
 //   * Fill a leaf row with push_back, or resize it before assigning through operator[].
@@ -28,17 +33,19 @@
 //     leaves. This is checked on the host for the std and Kokkos backends.
 // Debug builds (no NDEBUG) check fill-pass writes against the counted sizes.
 //
-// Backend concept required by build_nd_impl:
+// Backend concept required by build_multi_impl:
 //   struct Backend {
 //     template <class U> using vector = ...;        // has size(); value semantics optional
 //     static void resize(vector<U>& v, std::size_t n); // contents may be discarded and left
 //                                                     // uninitialized (sized once per buffer)
 //     static auto raw_ptr(Vec& v);                  // U* or const U*, following Vec's constness
-//     static void for_each_index(std::size_t n, const F& f, Exec exec); // f(i), i in [0, n); may be async
 //     static std::size_t inclusive_scan(vector<Index>& v, Exec exec);   // in place; returns the
 //                                                                        // total; blocks the host
-//     static constexpr bool sequential = true;  // optional: roots run in order on the host;
-//                                               // lets DepthDims == 1 skip its offsets
+//     static constexpr bool sequential = true;  // optional: roots run in order on the host, so
+//                                               // bodies may be host-only and DepthDims == 1
+//                                               // skips its offsets
+//     static void for_each_index(std::size_t n, const F& f, Exec exec); // unless sequential:
+//                                                                        // f(i), i in [0, n); may be async
 //   };
 //
 // A backend header defines, in namespace <backend>::detail,
@@ -50,10 +57,12 @@
 #include <ports-of-call/portability.hpp>
 #include <ports-of-call/portable_errors.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <limits>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -361,17 +370,60 @@ struct SeqFillRow {
 };
 
 // ============================================================
-// Kernels (namespace scope: CUDA forbids host-function-local types as kernel arguments)
+// Inert proxy: rows of an array with no work in the current pass
 // ============================================================
+//
+// build_multi gives every array a row in every pass. An array that has already counted all
+// of its levels gets an inert row in the remaining count passes: it accepts the same calls,
+// discards them, and only_fill skips its lambda.
+
+template <class T, int Depth, int Cur>
+struct InertRow {
+  static constexpr bool is_fill_phase = false;
+  static constexpr bool is_leaf = (Cur == Depth - 1);
+
+  InertRow() = default;
+  InertRow(const InertRow &) = delete;
+  InertRow &operator=(const InertRow &) = delete;
+
+  PORTABLE_FORCEINLINE_FUNCTION void resize(std::size_t) {}
+
+  PORTABLE_FORCEINLINE_FUNCTION auto operator[](std::size_t) const
+    requires(!is_leaf)
+  {
+    return InertRow<T, Depth, Cur + 1>();
+  }
+  PORTABLE_FORCEINLINE_FUNCTION NoOpElem operator[](std::size_t) const
+    requires(is_leaf)
+  {
+    return {};
+  }
+
+  PORTABLE_FORCEINLINE_FUNCTION auto emplace_back()
+    requires(!is_leaf)
+  {
+    return InertRow<T, Depth, Cur + 1>();
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(const T &)
+    requires(is_leaf)
+  {}
+};
+
+// ============================================================
+// Slots: one array's part of one pass
+// ============================================================
+//
+// A slot holds the pointers one array needs for one pass and is cheap to copy into kernels.
+// make_row(i) builds root i's row for that array; the optional finish(i, row) runs after the
+// body returns.
 
 // Count pass for level Target: writes all of out[0..n_Target] (out[k + 1] = size of node k).
-template <class T, int Depth, int Target, class Index, class Body>
-struct CountKernel {
+template <class T, int Depth, int Target, class Index>
+struct CountSlot {
   offsets_table<Index, Depth> off; // levels < Target
   Index *out;
-  Body body;
 
-  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const {
+  PORTABLE_FORCEINLINE_FUNCTION auto make_row(const std::size_t i) const {
     Index *counts = out + 1;
     if (i == 0) out[0] = 0;
     if constexpr (Target > 1) {
@@ -385,22 +437,104 @@ struct CountKernel {
       for (Index k = lo; k < hi; ++k)
         counts[k] = 0;
     }
-    CountRow<T, Depth, Target, 1, Index> row(off, counts, static_cast<Index>(i));
-    body(i, row);
-    if constexpr (Target == 1) counts[i] = row.cursor;
+    return CountRow<T, Depth, Target, 1, Index>(off, counts, static_cast<Index>(i));
+  }
+  template <class Row>
+  PORTABLE_FORCEINLINE_FUNCTION void finish(const std::size_t i, const Row &row) const {
+    if constexpr (Target == 1) out[i + 1] = row.cursor;
   }
 };
 
-template <class T, int Depth, class Index, class Body>
-struct FillKernel {
+template <class T, int Depth, class Index>
+struct FillSlot {
   offsets_table<Index, Depth> off;
   T *values;
-  Body body;
 
-  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const {
-    FillRow<T, Depth, 1, Index> row(off, values, static_cast<Index>(i));
-    body(i, row);
+  PORTABLE_FORCEINLINE_FUNCTION auto make_row(const std::size_t i) const {
+    return FillRow<T, Depth, 1, Index>(off, values, static_cast<Index>(i));
   }
+};
+
+template <class T, int Depth>
+struct InertSlot {
+  PORTABLE_FORCEINLINE_FUNCTION auto make_row(std::size_t) const {
+    return InertRow<T, Depth, 1>();
+  }
+};
+
+// Sequential depth-1 slots: the running position lives in the host-side builder.
+template <class T>
+struct SeqCountSlot {
+  std::size_t *pos;
+
+  POC_ALWAYS_INLINE auto make_row(std::size_t) const { return SeqCountRow<T>(*pos); }
+};
+
+template <class T>
+struct SeqFillSlot {
+  T *values;
+  std::size_t *pos;
+  std::size_t total;
+
+  POC_ALWAYS_INLINE auto make_row(std::size_t) const { return SeqFillRow<T>(values, *pos, total); }
+};
+
+// Kernel-friendly list of slots (std::tuple is not trivially copyable).
+template <class... Slots>
+struct slot_pack {};
+
+template <class S, class... Rest>
+struct slot_pack<S, Rest...> {
+  S head;
+  slot_pack<Rest...> tail;
+};
+
+inline slot_pack<> make_slot_pack() { return {}; }
+
+template <class S, class... Rest>
+slot_pack<S, Rest...> make_slot_pack(const S &s, const Rest &...rest) {
+  return {s, make_slot_pack(rest...)};
+}
+
+// ============================================================
+// Kernels (namespace scope: CUDA forbids host-function-local types as kernel arguments)
+// ============================================================
+//
+// For root i, build one row per slot, call body(i, rows...), then finish each row. Rows are
+// non-copyable, so each recursion level builds one in place instead of collecting them in a
+// tuple. run_root_host is the host-only twin used by sequential backends, whose bodies may be
+// host-only.
+
+template <class Body, class Pack, class... Rows>
+PORTABLE_FORCEINLINE_FUNCTION void run_root(const Body &body, const std::size_t i, const Pack &p,
+                                            Rows &...rows) {
+  if constexpr (std::is_same_v<Pack, slot_pack<>>) {
+    body(i, rows...);
+  } else {
+    auto row = p.head.make_row(i);
+    run_root(body, i, p.tail, rows..., row);
+    if constexpr (requires { p.head.finish(i, row); }) p.head.finish(i, row);
+  }
+}
+
+template <class Body, class Pack, class... Rows>
+POC_ALWAYS_INLINE void run_root_host(const Body &body, const std::size_t i, const Pack &p,
+                                     Rows &...rows) {
+  if constexpr (std::is_same_v<Pack, slot_pack<>>) {
+    body(i, rows...);
+  } else {
+    auto row = p.head.make_row(i);
+    run_root_host(body, i, p.tail, rows..., row);
+    if constexpr (requires { p.head.finish(i, row); }) p.head.finish(i, row);
+  }
+}
+
+template <class Body, class Pack>
+struct PassKernel {
+  Body body;
+  Pack slots;
+
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const { run_root(body, i, slots); }
 };
 
 // ============================================================
@@ -481,95 +615,156 @@ inline void require_fits(const std::size_t n) {
                           "ragged::build_nd: Index type is too narrow for this ragged array");
 }
 
-// Count pass + scan for one level; returns the number of nodes (or values) on the next level.
-template <class Backend, class T, int Depth, int Level, class Index, class Body, class Exec>
-std::size_t count_level(typename Backend::template vector<Index> &level_off,
-                        offsets_table<Index, Depth> &off, const std::size_t n_nodes,
-                        const std::size_t n_root, const Body &body, Exec exec) {
-  Backend::resize(level_off, n_nodes + 1);
-  Index *p = Backend::raw_ptr(level_off);
-  Backend::for_each_index(n_root, CountKernel<T, Depth, Level, Index, Body>{off, p, body},
-                          exec);
-  const std::size_t total = Backend::inclusive_scan(level_off, exec);
-  require_fits<Index>(total);
-  off[Level] = p;
-  return total;
+// One array of a build_multi call: element type, depth and index type, as in build_nd.
+template <class T, int DepthDims, class Index = std::size_t>
+struct spec {
+  using value_type = T;
+  using index_type = Index;
+  static constexpr int depth = DepthDims;
+};
+
+// Host-side build state of one array.
+template <class Backend, class Spec>
+struct ArrayBuilder {
+  using T = typename Spec::value_type;
+  using Index = typename Spec::index_type;
+  static constexpr int depth = Spec::depth;
+  using out_t = ContiguousRaggedOffsets<Backend, T, depth, Index>;
+
+  // Depth 1 on a sequential backend uses the exact-allocation path (see "Depth-1 count / fill
+  // proxies"). Otherwise depth 1 builds the depth-2 rows and drops their offsets at the end.
+  static constexpr bool seq_flat = (depth == 1 && is_sequential_v<Backend>);
+  static constexpr int rows_depth = (depth == 1) ? 2 : depth;
+  static constexpr int n_count_passes = rows_depth - 1;
+
+  using fill_row_t =
+      std::conditional_t<seq_flat, SeqFillRow<T>, FillRow<T, rows_depth, 1, Index>>;
+
+  template <class U>
+  using vec_t = typename Backend::template vector<U>;
+
+  std::array<vec_t<Index>, rows_depth> offsets{};
+  vec_t<T> values{};
+  offsets_table<Index, rows_depth> off{};
+  std::size_t n_nodes; // nodes on the level being counted; the number of leaves once counted
+  std::size_t pos = 0; // running position of the sequential depth-1 path
+
+  explicit ArrayBuilder(const std::size_t n_root) : n_nodes(n_root) {
+    require_fits<Index>(n_root);
+  }
+
+  // Slot for count pass P; this array counts its level P in passes 1..n_count_passes.
+  template <int P>
+  auto count_slot() {
+    if constexpr (P > n_count_passes) {
+      return InertSlot<T, rows_depth>{};
+    } else if constexpr (seq_flat) {
+      return SeqCountSlot<T>{&pos};
+    } else {
+      Backend::resize(offsets[P], n_nodes + 1);
+      return CountSlot<T, rows_depth, P, Index>{off, Backend::raw_ptr(offsets[P])};
+    }
+  }
+
+  // After count pass P: finish level P.
+  template <int P, class Exec>
+  void after_count(Exec exec) {
+    if constexpr (P <= n_count_passes) {
+      if constexpr (seq_flat) {
+        n_nodes = pos;
+      } else {
+        n_nodes = Backend::inclusive_scan(offsets[P], exec);
+        off[P] = Backend::raw_ptr(offsets[P]);
+      }
+      require_fits<Index>(n_nodes);
+    }
+  }
+
+  // Allocates the values (once, exactly) and returns the fill-pass slot.
+  auto fill_slot() {
+    Backend::resize(values, n_nodes);
+    if constexpr (seq_flat) {
+      pos = 0;
+      return SeqFillSlot<T>{Backend::raw_ptr(values), &pos, n_nodes};
+    } else {
+      return FillSlot<T, rows_depth, Index>{off, Backend::raw_ptr(values)};
+    }
+  }
+
+  out_t result(const std::size_t n_root) {
+    // A shortfall means the body is not deterministic; the unwritten tail would be garbage.
+    if constexpr (seq_flat)
+      PORTABLE_REQUIRE(pos == n_nodes, "ragged::build_nd: fill pass wrote fewer values than counted");
+    out_t out;
+    out.n_root = n_root;
+    out.total_leaves = n_nodes;
+    out.values = std::move(values);
+    if constexpr (depth >= 2) out.offsets = std::move(offsets);
+    return out;
+  }
+};
+
+// One pass over the roots with one slot per array.
+template <class Backend, class Body, class Exec, class... Slots>
+void run_pass(const std::size_t n_root, const Body &body, Exec exec, const Slots &...slots) {
+  const auto pack = make_slot_pack(slots...);
+  if constexpr (is_sequential_v<Backend>) {
+    // Roots run in order on the host; calling the body directly lets it be host-only.
+    for (std::size_t i = 0; i < n_root; ++i)
+      run_root_host(body, i, pack);
+  } else {
+    Backend::for_each_index(n_root, PassKernel<Body, std::decay_t<decltype(pack)>>{body, pack},
+                            exec);
+  }
+}
+
+// Builds every array in one set of passes: pass P counts level P of each array that has one
+// (the others get inert rows), and a final pass fills all of them. The body therefore runs
+// max(DepthDims - 1, 1) + 1 times per root, however many arrays there are.
+template <class Backend, class... Specs, class Body, class Exec>
+std::tuple<typename ArrayBuilder<Backend, Specs>::out_t...>
+build_multi_impl(const std::size_t n_root, const Body &body, Exec exec) {
+  using result_t = std::tuple<typename ArrayBuilder<Backend, Specs>::out_t...>;
+  static_assert(sizeof...(Specs) >= 1, "ragged::build_multi: at least one array is required.");
+  static_assert(std::is_invocable_v<const Body &, std::size_t,
+                                    typename ArrayBuilder<Backend, Specs>::fill_row_t &...>,
+                "ragged::build_nd / build_multi: body must be invocable as "
+                "body(size_t, row...), with one row per array.");
+  if (n_root == 0) return result_t{};
+
+  std::tuple<ArrayBuilder<Backend, Specs>...> arrays{ArrayBuilder<Backend, Specs>(n_root)...};
+  constexpr int n_passes = (std::max)({ArrayBuilder<Backend, Specs>::n_count_passes...});
+
+  const auto count_pass = [&]<int P>(std::integral_constant<int, P>) {
+    std::apply(
+        [&](auto &...a) {
+          run_pass<Backend>(n_root, body, exec, a.template count_slot<P>()...);
+          (a.template after_count<P>(exec), ...);
+        },
+        arrays);
+  };
+  [&]<int... P>(std::integer_sequence<int, P...>) {
+    (count_pass(std::integral_constant<int, P + 1>{}), ...);
+  }(std::make_integer_sequence<int, n_passes>{});
+
+  return std::apply(
+      [&](auto &...a) {
+        run_pass<Backend>(n_root, body, exec, a.fill_slot()...);
+        return result_t(a.result(n_root)...);
+      },
+      arrays);
 }
 
 template <class Backend, class T, int DepthDims, class Index, class Body, class Exec>
 ContiguousRaggedOffsets<Backend, T, DepthDims, Index>
 build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
-  using out_t = ContiguousRaggedOffsets<Backend, T, DepthDims, Index>;
-
-  if constexpr (DepthDims == 1 && is_sequential_v<Backend>) {
-    using count_row_t = SeqCountRow<T>;
-    using fill_row_t = SeqFillRow<T>;
-    static_assert(std::is_invocable_v<const Body &, std::size_t, fill_row_t &>,
-                  "ragged::build_nd: body must be invocable as body(size_t, row).");
-    // Exact-allocation path; see "Depth-1 count / fill proxies" for the tradeoff.
-    out_t out;
-    out.n_root = n_root;
-    // Same Index requirements as the offsets path, so all backends accept the same builds.
-    require_fits<Index>(n_root);
-
-    // 1. Count: every row adds its size to the running total; nothing is allocated.
-    std::size_t total = 0;
-    for (std::size_t i = 0; i < n_root; ++i) {
-      count_row_t row(total);
-      body(i, row);
-    }
-    require_fits<Index>(total);
-
-    // 2. Allocate once, exactly: this buffer is the only allocation of the build.
-    Backend::resize(out.values, total);
-
-    // 3. Fill: rows are written back to back in root order, as counted.
-    std::size_t pos = 0;
-    T *v = Backend::raw_ptr(out.values);
-    for (std::size_t i = 0; i < n_root; ++i) {
-      fill_row_t row(v, pos, total);
-      body(i, row);
-    }
-    // A shortfall means the body is not deterministic; the unwritten tail would be garbage.
-    PORTABLE_REQUIRE(pos == total, "ragged::build_nd: fill pass wrote fewer values than counted");
-    out.total_leaves = total;
-    return out;
-  } else if constexpr (DepthDims == 1) {
-    // Same rows as depth 2; the offsets are released on return.
-    auto rows = build_nd_impl<Backend, T, 2, Index>(n_root, body, exec);
-    out_t out;
-    out.values = std::move(rows.values);
-    out.n_root = rows.n_root;
-    out.total_leaves = rows.total_leaves;
-    return out;
-  } else {
-    static_assert(std::is_invocable_v<const Body &, std::size_t, FillRow<T, DepthDims, 1, Index> &>,
-                  "ragged::build_nd: body must be invocable as body(size_t, row).");
-    out_t out;
-    out.n_root = n_root;
-    if (n_root == 0) return out;
-    require_fits<Index>(n_root);
-
-    offsets_table<Index, DepthDims> off;
-    std::size_t n_nodes = n_root;
-    [&]<int... L>(std::integer_sequence<int, L...>) {
-      ((n_nodes = count_level<Backend, T, DepthDims, L + 1>(out.offsets[L + 1], off, n_nodes,
-                                                            n_root, body, exec)),
-       ...);
-    }(std::make_integer_sequence<int, DepthDims - 1>{});
-
-    out.total_leaves = n_nodes;
-    Backend::resize(out.values, n_nodes);
-    Backend::for_each_index(
-        n_root, FillKernel<T, DepthDims, Index, Body>{off, Backend::raw_ptr(out.values), body},
-        exec);
-    return out;
-  }
+  return std::get<0>(build_multi_impl<Backend, spec<T, DepthDims, Index>>(n_root, body, exec));
 }
 
 } // namespace ragged_detail
 
-// Public names of a backend namespace: span, only_fill, ContiguousRagged and build_nd.
+// Public names of a backend namespace: span, only_fill, ContiguousRagged, build_nd, spec and
+// build_multi.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
@@ -589,4 +784,15 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
       -> ContiguousRagged<T, DepthDims, Index, Exec> {                                         \
     return ::ragged_detail::build_nd_impl<detail::backend_for<Exec>, T, DepthDims, Index>(     \
         n_root, body, exec);                                                                   \
+  }                                                                                            \
+                                                                                               \
+  template <class T, int DepthDims, class Index = std::size_t>                                 \
+  using spec = ::ragged_detail::spec<T, DepthDims, Index>;                                     \
+                                                                                               \
+  template <class... Specs, class Exec = detail::default_exec, class Body>                     \
+  auto build_multi(const std::size_t n_root, const Body &body, const Exec &exec = Exec{})      \
+      -> std::tuple<ContiguousRagged<typename Specs::value_type, Specs::depth,                 \
+                                     typename Specs::index_type, Exec>...> {                   \
+    return ::ragged_detail::build_multi_impl<detail::backend_for<Exec>, Specs...>(n_root, body, \
+                                                                                exec);         \
   }

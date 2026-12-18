@@ -472,5 +472,92 @@ TEST_CASE("ragged depth 1 uses the sequential path on Kokkos::Serial", "[ragged]
     if (keep(i, 60)) expected.push_back(val(i, 1));
   REQUIRE(std::vector<double>(flat.values_ptr(), flat.values_ptr() + flat.total_leaves) ==
           expected);
+
+  // build_multi also calls host-only bodies directly on Kokkos::Serial.
+  auto [rows, flat2] = ragged::build_multi<ragged::spec<double, 2>, ragged::spec<double, 1>>(
+      n_root,
+      [=](std::size_t i, auto &ra, auto &rb) {
+        for (std::size_t j = 0; j < n_a(i); ++j)
+          ra.push_back(ragged::only_fill(ra, [&] { return val(i, j); }));
+        if (keep(i, 60)) rb.push_back(ragged::only_fill(rb, [&] { return val(i, 1); }));
+      },
+      Kokkos::Serial{});
+  check_depth2(rows, n_root);
+  REQUIRE(std::vector<double>(flat2.values_ptr(), flat2.values_ptr() + flat2.total_leaves) ==
+          expected);
+}
+#endif
+
+TEST_CASE("ragged build_multi builds several arrays from one body", "[ragged][multi]") {
+  constexpr std::size_t n_root = 31;
+  // Depths 2, 3 and 1 with different value and index types, filled in different styles.
+  auto [rows, tree, flat] =
+      ragged::build_multi<ragged::spec<double, 2>, ragged::spec<double, 3, std::uint32_t>,
+                          ragged::spec<std::uint32_t, 1>>(
+          n_root, PORTABLE_LAMBDA(std::size_t i, auto &ra, auto &rb, auto &rc) {
+            ra.resize(n_a(i));
+            for (std::size_t j = 0; j < n_a(i); ++j)
+              ra[j] = ragged::only_fill(ra, [&] { return val(i, j); });
+            for (std::size_t j = 0; j < n_a(i); ++j) {
+              auto child = rb.emplace_back();
+              for (std::size_t k = 0; k < n_b(i, j); ++k)
+                child.push_back(ragged::only_fill(child, [&] { return val(i, j, k); }));
+            }
+            if (keep(i, 60))
+              rc.push_back(ragged::only_fill(rc, [&] { return static_cast<std::uint32_t>(i); }));
+          });
+  static_assert(std::is_same_v<decltype(rows), ragged::ContiguousRagged<double, 2>>);
+  static_assert(
+      std::is_same_v<decltype(tree), ragged::ContiguousRagged<double, 3, std::uint32_t>>);
+  static_assert(std::is_same_v<decltype(flat), ragged::ContiguousRagged<std::uint32_t, 1>>);
+
+  check_depth2(rows, n_root);
+  check_depth3(tree, n_root);
+  std::vector<std::uint32_t> expected;
+  for (std::size_t i = 0; i < n_root; ++i)
+    if (keep(i, 60)) expected.push_back(static_cast<std::uint32_t>(i));
+  REQUIRE(flat.n_root == n_root);
+  REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected);
+}
+
+TEST_CASE("ragged build_multi with no roots", "[ragged][multi]") {
+  auto [a, b] = ragged::build_multi<ragged::spec<double, 3>, ragged::spec<int, 1>>(
+      0, PORTABLE_LAMBDA(std::size_t, auto &ra, auto &rb) {
+        ra.resize(3);
+        rb.push_back(1);
+      });
+  REQUIRE(a.n_root == 0);
+  REQUIRE(a.total_leaves == 0);
+  REQUIRE(b.n_root == 0);
+  REQUIRE(b.total_leaves == 0);
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged build_multi runs the body once per pass of its deepest array",
+          "[ragged][multi]") {
+  constexpr std::size_t n_root = 17;
+  std::size_t passes = 0, fills = 0;
+  std::size_t *ppasses = &passes, *pfills = &fills;
+  auto [tree, flat] = ragged::build_multi<ragged::spec<double, 3>, ragged::spec<double, 1>>(
+      n_root, PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rf) {
+        if (i == 0) ++*ppasses;
+        for (std::size_t j = 0; j < n_a(i); ++j) {
+          auto child = rt.emplace_back();
+          for (std::size_t k = 0; k < n_b(i, j); ++k)
+            child.push_back(ragged::only_fill(child, [&] {
+              ++*pfills;
+              return val(i, j, k);
+            }));
+        }
+        // Depth 1 is counted in pass 1 and inert in pass 2.
+        if (keep(i, 60)) rf.push_back(ragged::only_fill(rf, [&] {
+          ++*pfills;
+          return val(i, 1);
+        }));
+      });
+  REQUIRE(passes == 3); // two count passes for depth 3, then one fill pass
+  REQUIRE(flat.total_leaves > 0);
+  REQUIRE(fills == tree.total_leaves + flat.total_leaves);
+  check_depth3(tree, n_root);
 }
 #endif
