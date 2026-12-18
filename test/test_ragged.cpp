@@ -561,3 +561,53 @@ TEST_CASE("ragged build_multi runs the body once per pass of its deepest array",
   check_depth3(tree, n_root);
 }
 #endif
+
+// leaf_span() exists exactly on fill-pass leaf rows.
+template <class Row>
+constexpr bool leaf_span_iff_fill() {
+  return ragged::is_fill_v<Row> == requires(Row &r) { r.leaf_span(); };
+}
+
+TEST_CASE("ragged leaf_span writes fill rows directly", "[ragged]") {
+  constexpr std::size_t n_root = 37;
+  SECTION("depth 1") {
+    auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      static_assert(leaf_span_iff_fill<std::remove_cvref_t<decltype(row)>>());
+      row.resize(n_a(i));
+      if constexpr (ragged::is_fill_v<decltype(row)>) {
+        const auto s = row.leaf_span();
+        for (std::size_t j = 0; j < s.size(); ++j)
+          s[j] = val(i, j);
+      }
+    });
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected_rows(n_root));
+  }
+  SECTION("depth 2") {
+    auto rag = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      static_assert(leaf_span_iff_fill<std::remove_cvref_t<decltype(row)>>());
+      row.resize(n_a(i));
+      if constexpr (ragged::is_fill_v<decltype(row)>) {
+        const auto s = row.leaf_span();
+        for (std::size_t j = 0; j < s.size(); ++j)
+          s[j] = val(i, j);
+      }
+    });
+    check_depth2(rag, n_root);
+  }
+  SECTION("depth 3, through data()") {
+    auto rag = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+      row.resize(n_a(i));
+      for (std::size_t j = 0; j < n_a(i); ++j) {
+        auto child = row[j];
+        static_assert(leaf_span_iff_fill<decltype(child)>());
+        child.resize(n_b(i, j));
+        if constexpr (ragged::is_fill_v<decltype(child)>) {
+          double *p = child.data();
+          for (std::size_t k = 0; k < n_b(i, j); ++k)
+            p[k] = val(i, j, k);
+        }
+      }
+    });
+    check_depth3(rag, n_root);
+  }
+}

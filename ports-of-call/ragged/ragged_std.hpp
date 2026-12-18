@@ -6,6 +6,7 @@
 //   * ragged_std::build_nd<T,DepthDims,Index>(n_root, body [, ignored_exec])
 //   * ragged_std::build_multi<ragged_std::spec<T,DepthDims,Index>...>(n_root, body [, ignored_exec])
 //   * ragged_std::only_fill(row, lambda)
+//   * ragged_std::is_fill_v<decltype(row)>
 //   * ragged_std::span<T>
 //   * ragged_std::ContiguousRagged<T,DepthDims,Index>
 

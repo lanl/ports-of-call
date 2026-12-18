@@ -14,6 +14,7 @@
 //   * ragged::build_nd<T,DepthDims,Index>(n_root, body [, exec_or_stream_or_ignored])
 //   * ragged::build_multi<ragged::spec<T,DepthDims,Index>...>(n_root, body [, exec...])
 //   * ragged::only_fill(row, lambda)
+//   * ragged::is_fill_v<decltype(row)>
 //   * ragged::span<T>
 // See ragged/ragged_offsets_core.hpp for the body contract.
 

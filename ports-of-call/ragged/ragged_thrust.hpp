@@ -6,6 +6,7 @@
 //   * ragged_thrust::build_nd<T,DepthDims,Index,Stream>(n_root, body [, stream])
 //   * ragged_thrust::build_multi<ragged_thrust::spec<T,DepthDims,Index>...>(n_root, body [, stream])
 //   * ragged_thrust::only_fill(row, lambda)
+//   * ragged_thrust::is_fill_v<decltype(row)>
 //   * ragged_thrust::span<T>
 //   * ragged_thrust::ContiguousRagged<T,DepthDims,Index>
 //

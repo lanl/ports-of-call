@@ -25,6 +25,9 @@
 //     (Debug builds of the sequential depth-1 path reject indexing past a row's current size.)
 //   * Element values are only meaningful in the fill pass. Wrap expensive value computations
 //     in only_fill(row, f): f is not called in count passes.
+//   * To write a leaf row directly, use leaf_span() (or data()) after resizing it, in the fill
+//     pass only: count-pass rows have no storage, so guard the code with
+//     `if constexpr (is_fill_v<decltype(row)>)`.
 //   * Use a single handle per node: `auto child = row[j];` then work through `child`.
 //     Each fresh handle appends from position 0, so `row[j].push_back(a); row[j].push_back(b);`
 //     does not append twice.
@@ -91,6 +94,12 @@ PORTABLE_FORCEINLINE_FUNCTION auto only_fill(const Row &, F &&f) {
     return NoOpValue{};
   }
 }
+
+// True for fill-pass rows; pass decltype(row). A trait rather than a function, because before
+// C++23 a reference parameter cannot appear in a constant expression: some compilers reject
+// both `if constexpr (is_fill(row))` and `if constexpr (row.is_fill_phase)`.
+template <class Row>
+inline constexpr bool is_fill_v = std::remove_cvref_t<Row>::is_fill_phase;
 
 // Count-pass stand-in for a leaf element: swallows assignments.
 struct NoOpElem {
@@ -367,6 +376,10 @@ struct SeqFillRow {
     PORTABLE_REQUIRE(pos < total, "ragged::build_nd: push_back exceeds counted size");
     values[pos++] = v;
   }
+
+  // The row's current size: call after resizing it to its final size.
+  POC_ALWAYS_INLINE T *data() const { return values + b; }
+  POC_ALWAYS_INLINE span<T> leaf_span() const { return span<T>(data(), pos - b); }
 };
 
 // ============================================================
@@ -763,8 +776,8 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
 
 } // namespace ragged_detail
 
-// Public names of a backend namespace: span, only_fill, ContiguousRagged, build_nd, spec and
-// build_multi.
+// Public names of a backend namespace: span, only_fill, is_fill_v, ContiguousRagged, build_nd,
+// spec and build_multi.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
@@ -772,6 +785,7 @@ build_nd_impl(const std::size_t n_root, const Body &body, Exec exec) {
   using span = ::ragged_detail::span<T>;                                                       \
                                                                                                \
   using ::ragged_detail::only_fill;                                                            \
+  using ::ragged_detail::is_fill_v;                                                            \
                                                                                                \
   template <class T, int DepthDims, class Index = std::size_t,                                 \
             class Exec = detail::default_exec>                                                 \

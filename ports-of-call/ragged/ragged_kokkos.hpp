@@ -6,6 +6,7 @@
 //   * ragged_kokkos::build_nd<T,DepthDims,Index,ExecSpace>(n_root, body [, exec])
 //   * ragged_kokkos::build_multi<ragged_kokkos::spec<T,DepthDims,Index>...>(n_root, body [, exec])
 //   * ragged_kokkos::only_fill(row, lambda)
+//   * ragged_kokkos::is_fill_v<decltype(row)>
 //   * ragged_kokkos::span<T>
 //   * ragged_kokkos::ContiguousRagged<T,DepthDims,Index,ExecSpace>
 //
