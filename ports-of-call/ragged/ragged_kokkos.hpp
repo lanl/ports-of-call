@@ -5,6 +5,7 @@
 // Exposes only:
 //   * ragged_kokkos::build_nd<T,DepthDims,Index,ExecSpace>(n_root, body [, exec])
 //   * ragged_kokkos::build_multi<ragged_kokkos::spec<T,DepthDims,Index>...>(n_root, body [, exec])
+//   * ragged_kokkos::uniform<d...>(width...) and spec objects for uniform levels (see the core)
 //   * ragged_kokkos::only_fill(row, lambda)
 //   * ragged_kokkos::is_fill_v<decltype(row)>
 //   * ragged_kokkos::span<T>

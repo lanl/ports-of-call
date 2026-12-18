@@ -13,6 +13,8 @@
 // All backends provide:
 //   * ragged::build_nd<T,DepthDims,Index>(n_root, body [, exec_or_stream_or_ignored])
 //   * ragged::build_multi<ragged::spec<T,DepthDims,Index>...>(n_root, body [, exec...])
+//   * uniform levels: ragged::build_nd<T,DepthDims>(n_root, ragged::uniform<d...>(width...), body),
+//     ragged::build_multi(n_root, body, ragged::spec<T,DepthDims>{}.uniform<d...>(width...)...)
 //   * ragged::only_fill(row, lambda)
 //   * ragged::is_fill_v<decltype(row)>
 //   * ragged::span<T>

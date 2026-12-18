@@ -776,3 +776,194 @@ TEST_CASE("ragged view over caller buffers", "[ragged][view]") {
     REQUIRE(sum_depth3(r) == expected);
   }
 }
+
+TEST_CASE("ragged uniform levels", "[ragged][uniform]") {
+  constexpr std::size_t n_root = 23;
+  const std::size_t m = 4; // runtime width; n_a(i) and n_b(i, j) never exceed it
+
+  SECTION("N x M, rows may hold fewer than M values") {
+    auto rag = ragged::build_nd<double, 2>(
+        n_root, ragged::uniform<1>(m), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.resize(n_a(i));
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            row[j] = ragged::only_fill(row, [&] { return val(i, j); });
+        });
+    static_assert(std::is_same_v<decltype(rag), ragged::ContiguousRagged<double, 2, std::size_t,
+                                                                         ragged::detail::default_exec,
+                                                                         ragged::uniform_levels<1>>>);
+    static_assert(std::is_same_v<decltype(rag.root()),
+                                 ragged::view<double, 2, std::size_t, ragged::uniform_levels<1>>>);
+    REQUIRE(rag.total_leaves == n_root * m);
+    REQUIRE(rag.offsets[1].size() == 0);
+    REQUIRE(rag.widths[1] == m);
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged uniform NxM", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          if (root[i].size() != m || root[i].data() != root.values + i * m) ++fail;
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            if (root[i][j] != val(i, j)) ++fail;
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+  }
+
+  SECTION("depth 3, last level uniform") {
+    auto rag = ragged::build_nd<double, 3>(
+        n_root, ragged::uniform<2>(m), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row.emplace_back();
+            for (std::size_t k = 0; k < m; ++k)
+              child.push_back([&] { return val(i, j, k); });
+          }
+        });
+    REQUIRE(rag.offsets[2].size() == 0);
+    const auto off1 = offsets_host(rag, 1);
+    REQUIRE(off1.size() == n_root + 1);
+    for (std::size_t i = 0; i < n_root; ++i)
+      REQUIRE(std::size_t(off1[i + 1] - off1[i]) == n_a(i));
+    REQUIRE(rag.total_leaves == std::size_t(off1.back()) * m);
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged uniform last", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          if (root[i].size() != n_a(i)) ++fail;
+          for (std::size_t j = 0; j < root[i].size(); ++j) {
+            if (root[i][j].size() != m) ++fail;
+            for (std::size_t k = 0; k < m; ++k)
+              if (root[i][j][k] != val(i, j, k)) ++fail;
+          }
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+  }
+
+  SECTION("depth 3, first level uniform") {
+    auto rag = ragged::build_nd<double, 3>(
+        n_root, ragged::uniform<1>(m), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.resize(m);
+          for (std::size_t j = 0; j < m; ++j) {
+            auto child = row[j];
+            child.resize(n_b(i, j));
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child[k] = ragged::only_fill(child, [&] { return val(i, j, k); });
+          }
+        });
+    REQUIRE(rag.offsets[1].size() == 0);
+    const auto off2 = offsets_host(rag, 2);
+    REQUIRE(off2.size() == n_root * m + 1);
+    REQUIRE(rag.total_leaves == std::size_t(off2.back()));
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged uniform first", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          if (root[i].size() != m) ++fail;
+          for (std::size_t j = 0; j < m; ++j) {
+            if (root[i][j].size() != n_b(i, j)) ++fail;
+            for (std::size_t k = 0; k < root[i][j].size(); ++k)
+              if (root[i][j][k] != val(i, j, k)) ++fail;
+          }
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+  }
+
+  SECTION("depth 3, every level uniform") {
+    const std::size_t m2 = 3;
+    auto rag = ragged::build_nd<double, 3>(
+        n_root, ragged::uniform<1, 2>(m, m2), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < m; ++j) {
+            auto child = row.emplace_back();
+            for (std::size_t k = 0; k < m2; ++k)
+              child.push_back([&] { return val(i, j, k); });
+          }
+        });
+    REQUIRE(rag.offsets[1].size() == 0);
+    REQUIRE(rag.offsets[2].size() == 0);
+    REQUIRE(rag.total_leaves == n_root * m * m2);
+    std::vector<double> expected;
+    for (std::size_t i = 0; i < n_root; ++i)
+      for (std::size_t j = 0; j < m; ++j)
+        for (std::size_t k = 0; k < m2; ++k)
+          expected.push_back(val(i, j, k));
+    REQUIRE(to_host(rag.values_ptr(), rag.total_leaves) == expected);
+  }
+
+  SECTION("build_multi with spec objects and an explicit exec") {
+    auto [tree, rows] = ragged::build_multi(
+        n_root,
+        PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rr) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = rt.emplace_back();
+            for (std::size_t k = 0; k < m; ++k)
+              child.push_back([&] { return val(i, j, k); });
+            rr.push_back([&] { return val(i, j); });
+          }
+        },
+        ragged::spec<double, 3>{}.uniform<2>(m), ragged::spec<double, 2>{},
+        ragged::detail::default_exec{});
+    static_assert(std::is_same_v<decltype(tree),
+                                 ragged::ContiguousRagged<double, 3, std::size_t,
+                                                          ragged::detail::default_exec,
+                                                          ragged::uniform_levels<2>>>);
+    check_depth2(rows, n_root);
+    REQUIRE(tree.offsets[2].size() == 0);
+    REQUIRE(tree.total_leaves == rows.total_leaves * m);
+  }
+
+  SECTION("view over host data with a uniform last level") {
+    const std::vector<int> per_root{1, 3, 0, 2};
+    std::vector<int> off1(per_root.size() + 1);
+    const std::size_t n_children =
+        ragged::offsets_from_counts(per_root.data(), per_root.size(), off1.data());
+    std::vector<double> values(n_children * m);
+    for (std::size_t k = 0; k < values.size(); ++k)
+      values[k] = double(k);
+    const ragged::view<const double, 3, int, ragged::uniform_levels<2>> v(
+        values.data(), per_root.size(), off1.data(), int(m));
+    REQUIRE(v.size() == 4);
+    REQUIRE(v[1].size() == 3);
+    REQUIRE(v[1][2].size() == m);
+    REQUIRE(v[1][2][3] == double((off1[1] + 2) * int(m) + 3));
+    REQUIRE(v[3][0].leaf_span().data() == values.data() + off1[3] * int(m));
+  }
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged uniform levels need no count pass", "[ragged][uniform]") {
+  constexpr std::size_t n_root = 11;
+  std::size_t passes = 0;
+  std::size_t *ppasses = &passes;
+  auto grid = ragged::build_nd<double, 2>(
+      n_root, ragged::uniform<1>(3), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        if (i == 0) ++*ppasses;
+        for (std::size_t j = 0; j < 3; ++j)
+          row.push_back([&] { return val(i, j); });
+      });
+  REQUIRE(passes == 1);
+  REQUIRE(grid.total_leaves == n_root * 3);
+
+  // Only level 1 of the depth-3 array is ragged, so one count pass plus the fill pass.
+  passes = 0;
+  auto [tree, rows] = ragged::build_multi(
+      n_root,
+      PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rr) {
+        if (i == 0) ++*ppasses;
+        for (std::size_t j = 0; j < n_a(i); ++j) {
+          auto child = rt.emplace_back();
+          for (std::size_t k = 0; k < 2; ++k)
+            child.push_back([&] { return val(i, j, k); });
+          rr.push_back([&] { return val(i, j); });
+        }
+      },
+      ragged::spec<double, 3>{}.uniform<2>(2), ragged::spec<double, 2>{});
+  REQUIRE(passes == 2);
+  REQUIRE(tree.total_leaves == rows.total_leaves * 2);
+}
+#endif
