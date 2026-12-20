@@ -78,6 +78,7 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -195,6 +196,7 @@ struct NodeView : level_table<Index, Depth, U> {
         e(level_begin<Cur>(t, static_cast<Index>(node + 1))) {}
 
   PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
+  PORTABLE_FORCEINLINE_FUNCTION bool empty() const noexcept { return e == b; }
   PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
     return (d == 0) ? size() : 0u;
   }
@@ -220,7 +222,28 @@ struct NodeView : level_table<Index, Depth, U> {
   {
     return span<E>(data(), size());
   }
+  // A leaf row iterates over its values (range-for, std algorithms) and, as a contiguous range,
+  // converts to a std::span like a std::vector does
+  PORTABLE_FORCEINLINE_FUNCTION E *begin() const
+    requires(is_leaf)
+  {
+    return data();
+  }
+  PORTABLE_FORCEINLINE_FUNCTION E *end() const
+    requires(is_leaf)
+  {
+    return data() + size();
+  }
 };
+
+} // namespace ragged_detail
+
+// Node views do not own their values, so a span or subrange of a row returned by value is valid
+template <class E, int Depth, int Cur, class Index, unsigned U>
+inline constexpr bool std::ranges::enable_borrowed_range<
+    ragged_detail::NodeView<E, Depth, Cur, Index, U>> = true;
+
+namespace ragged_detail {
 
 // Root of a ragged array, and the public ragged::view for Depth >= 2: a non-owning view over
 // a values pointer and, per level, prefix offsets (or a width, for uniform levels). It never
@@ -254,6 +277,7 @@ struct RootView : level_table<Index, Depth, U> {
       : levels_t(o), values(o.values), n_root(o.n_root) {}
 
   PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return n_root; }
+  PORTABLE_FORCEINLINE_FUNCTION bool empty() const noexcept { return n_root == 0; }
   PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
     return (d == 0) ? n_root : 0u;
   }
@@ -720,6 +744,21 @@ struct ContiguousRaggedOffsets {
   // DepthDims == 1, otherwise root[i][j]...[k]. Views alias this container's storage.
   view_t<T, DepthDims, Index, Uniform> root() { return make_root<T>(*this); }
   view_t<const T, DepthDims, Index, Uniform> root() const { return make_root<const T>(*this); }
+
+  // Container access, as for a nested std::vector: a[i] is root()[i] (row i, or value i at
+  // DepthDims == 1), and size() / empty() count those. Host-side: on GPU backends the rows
+  // point at device memory, so read them only where that memory is accessible; pass root() to
+  // kernels.
+  decltype(auto) operator[](const std::size_t i) { return root()[i]; }
+  decltype(auto) operator[](const std::size_t i) const { return root()[i]; }
+  std::size_t size() const noexcept {
+    if constexpr (DepthDims == 1) {
+      return total_leaves;
+    } else {
+      return n_root;
+    }
+  }
+  bool empty() const noexcept { return size() == 0; }
 
   // Raw pointers to the owned allocations, the same on every backend (device memory on GPU
   // backends). Non-owning: valid until this container is destroyed or reassigned.

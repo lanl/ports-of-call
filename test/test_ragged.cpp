@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -691,14 +692,27 @@ TEST_CASE("ragged push_back(f) call counts and value types", "[ragged]") {
 }
 #endif
 
-// Generic read-side code: accepts an owned array's root() or a view over caller buffers.
-template <class View>
-double sum_depth3(const View &v) {
+// Generic read-side code written as for nested std::vectors: accepts those, an owned ragged
+// array, its root() or a view over caller buffers.
+template <class Rows>
+double sum_depth3(const Rows &v) {
   double s = 0;
   for (std::size_t i = 0; i < v.size(); ++i)
     for (std::size_t j = 0; j < v[i].size(); ++j)
-      for (const double x : v[i][j].leaf_span())
+      for (const double x : v[i][j])
         s += x;
+  return s;
+}
+
+template <class Rows>
+double sum_depth2(const Rows &v) {
+  double s = 0;
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    if (v[i].empty()) continue;
+    const std::span<const double> row = v[i];
+    for (const double x : row)
+      s += x;
+  }
   return s;
 }
 
@@ -1157,3 +1171,78 @@ TEST_CASE("ragged threaded std execution", "[ragged][threaded]") {
   }
 }
 #endif
+
+// Host builds, whose values the host can read through container access.
+#if defined(PORTABILITY_STRATEGY_NONE) ||                                                    \
+    (defined(PORTABILITY_STRATEGY_KOKKOS) && !defined(KOKKOS_ENABLE_CUDA) &&                 \
+     !defined(KOKKOS_ENABLE_HIP))
+#define RAGGED_TEST_HOST_VALUES 1
+#endif
+
+TEST_CASE("ragged arrays work in code written for nested std::vector", "[ragged]") {
+  constexpr std::size_t n_root = 29;
+  auto rows = ragged::build_nd<double, 2>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      row.push_back(val(i, j));
+  });
+  REQUIRE(rows.size() == n_root);
+  REQUIRE(!rows.empty());
+  REQUIRE(ragged::build_nd<double, 2>(0, PORTABLE_LAMBDA(std::size_t, auto &) {}).empty());
+
+  // Leaf rows are ranges, with empty(), in kernels too.
+  const auto root = rows.root();
+  int nfail = 0;
+  portableReduce(
+      "ragged leaf ranges", 0, int(n_root),
+      PORTABLE_LAMBDA(const int ii, int &fail) {
+        const std::size_t i = ii;
+        std::size_t j = 0;
+        for (const double x : root[i])
+          if (x != val(i, j++)) ++fail;
+        if (j != n_a(i) || root[i].empty() != (j == 0)) ++fail;
+      },
+      nfail);
+  REQUIRE(nfail == 0);
+
+#ifdef RAGGED_TEST_HOST_VALUES
+  std::vector<std::vector<double>> nested2(n_root);
+  std::vector<std::vector<std::vector<double>>> nested3(n_root);
+  for (std::size_t i = 0; i < n_root; ++i)
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      nested2[i].push_back(val(i, j));
+      nested3[i].emplace_back();
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        nested3[i][j].push_back(val(i, j, k));
+    }
+  auto tree = ragged::build_nd<double, 3>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j) {
+      auto child = row.emplace_back();
+      for (std::size_t k = 0; k < n_b(i, j); ++k)
+        child.push_back(val(i, j, k));
+    }
+  });
+  REQUIRE(sum_depth2(rows) == sum_depth2(nested2));
+  REQUIRE(sum_depth2(rows.root()) == sum_depth2(nested2));
+  REQUIRE(sum_depth3(tree) == sum_depth3(nested3));
+  REQUIRE(sum_depth3(tree.root()) == sum_depth3(nested3));
+
+  // Depth 1 indexes values, as std::vector<double> does.
+  auto flat = ragged::build_nd<double, 1>(n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      row.push_back(val(i, j));
+  });
+  const auto expected = expected_rows(n_root);
+  REQUIRE(flat.size() == expected.size());
+  for (std::size_t k = 0; k < expected.size(); ++k)
+    REQUIRE(flat[k] == expected[k]);
+
+  // Writes through rows of a non-const array, including a span over a temporary row.
+  rows[1][0] = -1.0;
+  const std::span<double> row2 = rows[2];
+  row2[0] = -2.0;
+  flat[0] = -3.0;
+  REQUIRE(rows.root()[1][0] == -1.0);
+  REQUIRE(rows.root()[2][0] == -2.0);
+  REQUIRE(flat.root()[0] == -3.0);
+#endif
+}
