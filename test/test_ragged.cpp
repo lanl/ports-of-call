@@ -1445,6 +1445,51 @@ TEST_CASE("ragged resizable rows", "[ragged][resizable]") {
     REQUIRE(c.total_leaves == 2 * grown);
   }
 
+  SECTION("depth 3: rows start empty with room at every level") {
+    // n_a / n_b are the capacities; the depth-4 array makes the depth-3 one inert in its last
+    // count pass.
+    auto [rag, deep] = ragged::build_multi(
+        n_root,
+        PORTABLE_LAMBDA(std::size_t i, auto &row, auto &d) {
+          row.reserve(n_a(i), [=](std::size_t j) { return n_b(i, j); });
+          d.emplace_back().emplace_back().push_back(val(i, 0));
+        },
+        ragged::spec<double, 3>{}.resizable(), ragged::spec<double, 4>{});
+    REQUIRE(deep.total_leaves == n_root);
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged resizable depth 3 reserve", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          const auto row = root[i];
+          if (!row.empty() || row.capacity() != n_a(i)) ++fail;
+          row.resize(row.capacity());
+          for (std::size_t j = 0; j < row.size(); ++j) {
+            const auto child = row[j];
+            if (!child.empty() || child.capacity() != n_b(i, j)) ++fail;
+            for (std::size_t k = 0; k < child.capacity(); ++k)
+              child.push_back(val(i, j, k));
+          }
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+    // Grown to the capacities, the rows are those of the ordinary build.
+    const auto c = ragged::compact(rag);
+    const auto plain = ragged::build_nd<double, 3>(
+        n_root, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row.emplace_back();
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child.push_back(val(i, j, k));
+          }
+        });
+    REQUIRE(offsets_host(c, 1) == offsets_host(plain, 1));
+    REQUIRE(offsets_host(c, 2) == offsets_host(plain, 2));
+    REQUIRE(to_host(c.values_ptr(), c.total_leaves) ==
+            to_host(plain.values_ptr(), plain.total_leaves));
+  }
+
   SECTION("depth 4 with a uniform last level, and build_multi") {
     auto [tree, rows] = ragged::build_multi(
         n_root,
@@ -1482,6 +1527,36 @@ TEST_CASE("ragged resizable rows", "[ragged][resizable]") {
     REQUIRE(ragged::compact(rag).n_root == 0);
   }
 }
+
+#if defined(PORTABILITY_STRATEGY_NONE) && defined(__unix__)
+#include <csignal>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+// The capacity check is on in every build, so this runs with and without NDEBUG.
+TEST_CASE("ragged resizable rows abort past their capacity", "[ragged][resizable]") {
+  auto rag = ragged::build_nd<double, 2>(
+      3, ragged::resizable, [](std::size_t, auto &row) { row.reserve(2); });
+  rag[0].resize(2); // at the capacity is fine
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) { // the child reports the error to /dev/null, then aborts without a core file
+    const rlimit no_core{0, 0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    const int null = open("/dev/null", O_WRONLY);
+    dup2(null, STDOUT_FILENO);
+    dup2(null, STDERR_FILENO);
+    rag[1].resize(3);
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFSIGNALED(status));
+  REQUIRE(WTERMSIG(status) == SIGABRT);
+  REQUIRE(rag[1].empty());
+}
+#endif
 
 #if defined(PORTABILITY_STRATEGY_NONE) && defined(_OPENMP)
 #include <omp.h>

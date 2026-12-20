@@ -41,7 +41,8 @@ namespace ragged_std {
 // Opt-in execution argument: run on OpenMP threads (sequentially without OpenMP). A pass over
 // fewer than serial_below items (roots, or the entries of a scan) runs on the calling thread,
 // since starting the threads would cost more than it saves. The default, 512 per available
-// thread, suits cheap bodies; lower it for expensive ones.
+// thread, suits cheap bodies. Lower it for expensive ones: threaded{.serial_below = 0} always
+// threads, e.g. for a few thousand rows that each do an integral or a table lookup.
 struct threaded {
 #ifdef _OPENMP
   std::size_t serial_below = 512 * static_cast<std::size_t>(omp_get_max_threads());

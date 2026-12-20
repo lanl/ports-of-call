@@ -27,12 +27,15 @@
 //   Resizable rows: build_nd<T, DepthDims>(n_root, resizable, body), or spec{}.resizable(),
 //   gives every row a size as well as its built extent, its capacity. In the body, resize /
 //   push_back / emplace_back set the size, as on std::vector, and reserve(n) raises only the
-//   capacity; the capacity is the largest of these. After the build, rows of a non-const array
-//   or view (on the host via a[i], in kernels via root()) take resize, push_back,
-//   emplace_back, assign and clear within their capacity, without moving anything: growing
-//   exposes values set to the fill value and children that start empty. clear_all(a) empties
-//   every row; compact(a) builds the ordinary array of the visible entries. The roots are
-//   fixed, and offsets / values / total_leaves describe the capacities.
+//   capacity; the capacity is the largest of these. On a non-leaf row, reserve(n, child_cap)
+//   also gives each child j < n a capacity of child_cap(j), so rows can start empty with room
+//   at every level (the body cannot reach a child past the row's size otherwise). After the
+//   build, rows of a non-const array or view (on the host via a[i], in kernels via root())
+//   take resize, push_back, emplace_back, assign and clear within their capacity, without
+//   moving anything: growing exposes values set to the fill value and children that start
+//   empty. clear_all(a) empties every row; compact(a) builds the ordinary array of the
+//   visible entries. The roots are fixed, and offsets / values / total_leaves describe the
+//   capacities.
 //
 //   refill_like<V>(existing, body [, exec]) fills new values of type V (default: the same
 //   type) laid out like an existing array of depth >= 2, in a single fill pass that reuses its
@@ -58,13 +61,19 @@
 //   * To write a leaf row directly, use leaf_span() (or data()) after resizing it, in the fill
 //     pass only: count-pass rows have no storage, so guard the code with
 //     `if constexpr (is_fill_v<decltype(row)>)`.
+//   * Count-pass rows have no size(): they do not track the sizes of every level (a child
+//     reached through row[j] starts from 0 in each handle, and levels counted in a later pass
+//     are not tracked at all). Keep the sizes the body sets in locals. Fill-pass rows, which
+//     are all a build_from_counts body sees, do have size().
 //   * Use a single handle per node: `auto child = row[j];` then work through `child`.
 //     Each fresh handle appends from position 0, so `row[j].push_back(a); row[j].push_back(b);`
 //     does not append twice.
 //   * Elements the body never writes are left uninitialized.
 //   * Index must be able to represent the number of nodes at every level and the number of
 //     leaves. This is checked on the host for the std and Kokkos backends.
-// Debug builds (no NDEBUG) check fill-pass writes against the counted sizes.
+// Debug builds (no NDEBUG) check fill-pass writes against the counted sizes. Resizing a
+// resizable row past its capacity after the build is checked in every build: past it, a row
+// would silently overwrite the next row's values or sizes.
 //
 // Backend concept required by build_multi_impl:
 //   struct Backend {
@@ -279,7 +288,8 @@ struct NodeView : level_table<Index, Depth, U> {
   // Resizable rows, after the build: sizes change within the capacity, and nothing moves, so
   // references and views stay valid. Growing exposes entries as std::vector does: values
   // become the fill value, children start empty. Different rows may be resized concurrently.
-  // The capacity is checked in debug builds only.
+  // The capacity is checked in every build: past it, a row would silently overwrite the next
+  // row's values or sizes.
   // v fills the values a leaf row exposes; a non-leaf row's new children start empty.
   PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t m, const E &v = E{}) const
     requires(resizable && !std::is_const_v<E>)
@@ -312,11 +322,17 @@ struct NodeView : level_table<Index, Depth, U> {
 
  protected:
   // Sets the size to m <= capacity(). Exposed values get *fill (unless fill is null); exposed
-  // children get size 0.
+  // children get size 0. The build's fill pass uses set_size_unchecked: its writes are
+  // already checked against the counted capacity, in debug builds as for every array.
   PORTABLE_FORCEINLINE_FUNCTION void set_size(const std::size_t m, const E *fill) const
     requires(resizable)
   {
-    PORTABLE_REQUIRE(m <= capacity(), "ragged: resize exceeds the row's capacity");
+    PORTABLE_ALWAYS_REQUIRE(m <= capacity(), "ragged: resize exceeds the row's capacity");
+    set_size_unchecked(m, fill);
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void set_size_unchecked(const std::size_t m, const E *fill) const
+    requires(resizable)
+  {
     Index &n = this->sizes[Cur][node];
     for (std::size_t k = n; k < m; ++k) {
       if constexpr (is_leaf) {
@@ -451,6 +467,16 @@ struct CountRow : level_table<Index, Depth, U> {
   {
     note_capacity(static_cast<Index>(n));
   }
+  // Also reserves child_capacity(j) for each child j < n (counted in the pass of their level).
+  template <class F>
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(const std::size_t n, const F &child_capacity)
+    requires(resizable && !is_leaf)
+  {
+    note_capacity(static_cast<Index>(n));
+    if constexpr (Cur < Target)
+      for (std::size_t j = 0; j < n; ++j)
+        child(static_cast<Index>(j)).reserve(static_cast<std::size_t>(child_capacity(j)));
+  }
   // What this row adds to the count: its capacity for resizable rows, else its size.
   PORTABLE_FORCEINLINE_FUNCTION Index counted() const { return resizable ? cap : cursor; }
 
@@ -545,6 +571,10 @@ struct FillRow : NodeView<T, Depth, Cur, Index, U> {
   PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t)
     requires(resizable)
   {}
+  template <class F>
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t, const F &)
+    requires(resizable && !is_leaf)
+  {}
 
   PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
@@ -588,7 +618,7 @@ struct FillRow : NodeView<T, Depth, Cur, Index, U> {
  private:
   // Resizable rows: the size follows the cursor; values are left for the body to write.
   PORTABLE_FORCEINLINE_FUNCTION void record() {
-    if constexpr (resizable) this->set_size(cursor, nullptr);
+    if constexpr (resizable) this->set_size_unchecked(cursor, nullptr);
   }
 };
 
@@ -701,6 +731,10 @@ struct InertRow {
 
   PORTABLE_FORCEINLINE_FUNCTION void resize(std::size_t) {}
   PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t) {}
+  template <class F>
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t, const F &)
+    requires(!is_leaf)
+  {}
 
   PORTABLE_FORCEINLINE_FUNCTION auto operator[](std::size_t) const
     requires(!is_leaf)
@@ -906,15 +940,18 @@ struct ContiguousRaggedOffsets {
 
   // The public view (view_t), cheap to copy into kernels: span<T> of all values for
   // DepthDims == 1, otherwise root[i][j]...[k]. Views alias this container's storage.
-  view_t<T, DepthDims, Index, Layout> root() { return make_root<T>(*this); }
-  view_t<const T, DepthDims, Index, Layout> root() const { return make_root<const T>(*this); }
+  // Host-side; always inlined, as host loops reach every row through root() or a[i].
+  POC_ALWAYS_INLINE view_t<T, DepthDims, Index, Layout> root() { return make_root<T>(*this); }
+  POC_ALWAYS_INLINE view_t<const T, DepthDims, Index, Layout> root() const {
+    return make_root<const T>(*this);
+  }
 
   // Container access, as for a nested std::vector: a[i] is root()[i] (row i, or value i at
   // DepthDims == 1), and size() / empty() count those. Host-side: on GPU backends the rows
   // point at device memory, so read them only where that memory is accessible; pass root() to
   // kernels.
-  decltype(auto) operator[](const std::size_t i) { return root()[i]; }
-  decltype(auto) operator[](const std::size_t i) const { return root()[i]; }
+  POC_ALWAYS_INLINE decltype(auto) operator[](const std::size_t i) { return root()[i]; }
+  POC_ALWAYS_INLINE decltype(auto) operator[](const std::size_t i) const { return root()[i]; }
   std::size_t size() const noexcept {
     if constexpr (DepthDims == 1) {
       return total_leaves;
@@ -947,7 +984,7 @@ struct ContiguousRaggedOffsets {
 
  private:
   template <class E, class Self>
-  static auto make_root(Self &self) {
+  POC_ALWAYS_INLINE static auto make_root(Self &self) {
     E *v = Backend::raw_ptr(self.values);
     if constexpr (DepthDims == 1) {
       return span<E>(v, self.total_leaves);
