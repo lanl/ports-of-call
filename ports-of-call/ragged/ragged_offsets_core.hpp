@@ -24,6 +24,16 @@
 //   emplace_back, up to the width; reading back, every row has size() == width, and entries
 //   the body did not write are uninitialized.
 //
+//   Resizable rows: build_nd<T, DepthDims>(n_root, resizable, body), or spec{}.resizable(),
+//   gives every row a size as well as its built extent, its capacity. In the body, resize /
+//   push_back / emplace_back set the size, as on std::vector, and reserve(n) raises only the
+//   capacity; the capacity is the largest of these. After the build, rows of a non-const array
+//   or view (on the host via a[i], in kernels via root()) take resize, push_back,
+//   emplace_back, assign and clear within their capacity, without moving anything: growing
+//   exposes values set to the fill value and children that start empty. clear_all(a) empties
+//   every row; compact(a) builds the ordinary array of the visible entries. The roots are
+//   fixed, and offsets / values / total_leaves describe the capacities.
+//
 //   refill_like<V>(existing, body [, exec]) fills new values of type V (default: the same
 //   type) laid out like an existing array of depth >= 2, in a single fill pass that reuses its
 //   offsets: the shape is never recounted.
@@ -141,24 +151,40 @@ struct NoOpElem {
 template <class Index, int Depth>
 using offsets_table = PortsOfCall::array<const Index *, Depth>;
 
-// Bit d set: level d is uniform. Every node of a uniform level has the same number of entries
-// at the next level (its width, a runtime value), so the level stores that width instead of
-// offsets: node k owns [k * width, (k + 1) * width).
+// Layout bits (the U / Layout template argument), fixed at compile time:
+// * Bit d set: level d is uniform. Every node of a uniform level has the same number of
+//   entries at the next level (its width, a runtime value), so the level stores that width
+//   instead of offsets: node k owns [k * width, (k + 1) * width).
+// * resizable_rows: every row also has a size, at most its built extent (its capacity), that
+//   can change after the build, as std::vector sizes do. One sizes array per level.
 template <int... Levels>
 inline constexpr unsigned uniform_levels = ((1u << Levels) | ... | 0u);
+inline constexpr unsigned resizable_rows = 1u << 31;
 
 constexpr bool is_uniform_level(const unsigned U, const int d) { return ((U >> d) & 1u) != 0; }
+constexpr bool has_uniform_levels(const unsigned U) { return (U & ~resizable_rows) != 0; }
+constexpr bool is_resizable(const unsigned U) { return (U & resizable_rows) != 0; }
 
-// Per-level shape: offsets for ragged levels and, when there are uniform levels, their
-// widths. Entry d is valid for d = 1..Depth-1.
-template <class Index, int Depth, unsigned U>
-struct level_table {
-  offsets_table<Index, Depth> off{};
+// Per-level shape. Entry d is valid for d = 1..Depth-1: offsets for ragged levels, widths for
+// uniform ones, and the row sizes when rows are resizable. The parts a layout does not use
+// are empty bases, so they cost nothing.
+template <class Index, int Depth, bool>
+struct level_widths {
   PortsOfCall::array<Index, Depth> width{};
 };
-
 template <class Index, int Depth>
-struct level_table<Index, Depth, 0u> {
+struct level_widths<Index, Depth, false> {};
+
+template <class Index, int Depth, bool>
+struct level_sizes {
+  PortsOfCall::array<Index *, Depth> sizes{};
+};
+template <class Index, int Depth>
+struct level_sizes<Index, Depth, false> {};
+
+template <class Index, int Depth, unsigned U>
+struct level_table : level_widths<Index, Depth, has_uniform_levels(U)>,
+                     level_sizes<Index, Depth, is_resizable(U)> {
   offsets_table<Index, Depth> off{};
 };
 
@@ -187,22 +213,31 @@ PORTABLE_FORCEINLINE_FUNCTION Index descend(const level_table<Index, Depth, U> &
 // Read access: node views over finished offsets
 // ============================================================
 
-// Node at level Cur. Its children (or, at the leaf level, its values) occupy [b, e).
+// Node at level Cur. Its children (or, at the leaf level, its values) occupy [b, e); with
+// resizable rows that is the capacity, and the first size() of them are visible.
 template <class E, int Depth, int Cur, class Index, unsigned U = 0>
 struct NodeView : level_table<Index, Depth, U> {
   static_assert(1 <= Cur && Cur < Depth);
   static constexpr bool is_leaf = (Cur == Depth - 1);
+  static constexpr bool resizable = is_resizable(U);
   using levels_t = level_table<Index, Depth, U>;
 
   E *values;
-  Index b, e;
+  Index node, b, e;
 
-  PORTABLE_FORCEINLINE_FUNCTION NodeView(const levels_t &t, E *v, const Index node)
-      : levels_t(t), values(v), b(level_begin<Cur>(t, node)),
-        e(level_begin<Cur>(t, static_cast<Index>(node + 1))) {}
+  PORTABLE_FORCEINLINE_FUNCTION NodeView(const levels_t &t, E *v, const Index k)
+      : levels_t(t), values(v), node(k), b(level_begin<Cur>(t, k)),
+        e(level_begin<Cur>(t, static_cast<Index>(k + 1))) {}
 
-  PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept { return e - b; }
-  PORTABLE_FORCEINLINE_FUNCTION bool empty() const noexcept { return e == b; }
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t size() const noexcept {
+    if constexpr (resizable) {
+      return this->sizes[Cur][node];
+    } else {
+      return e - b;
+    }
+  }
+  PORTABLE_FORCEINLINE_FUNCTION std::size_t capacity() const noexcept { return e - b; }
+  PORTABLE_FORCEINLINE_FUNCTION bool empty() const noexcept { return size() == 0; }
   PORTABLE_FORCEINLINE_FUNCTION std::size_t extent(const int d) const noexcept {
     return (d == 0) ? size() : 0u;
   }
@@ -240,6 +275,58 @@ struct NodeView : level_table<Index, Depth, U> {
   {
     return data() + size();
   }
+
+  // Resizable rows, after the build: sizes change within the capacity, and nothing moves, so
+  // references and views stay valid. Growing exposes entries as std::vector does: values
+  // become the fill value, children start empty. Different rows may be resized concurrently.
+  // The capacity is checked in debug builds only.
+  // v fills the values a leaf row exposes; a non-leaf row's new children start empty.
+  PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t m, const E &v = E{}) const
+    requires(resizable && !std::is_const_v<E>)
+  {
+    set_size(m, &v);
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void assign(const std::size_t m, const E &v) const
+    requires(resizable && is_leaf && !std::is_const_v<E>)
+  {
+    set_size(0, nullptr);
+    set_size(m, &v);
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void clear() const
+    requires(resizable && !std::is_const_v<E>)
+  {
+    set_size(0, nullptr);
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void push_back(const E &v) const
+    requires(resizable && is_leaf && !std::is_const_v<E>)
+  {
+    set_size(size() + 1, &v);
+  }
+  PORTABLE_FORCEINLINE_FUNCTION auto emplace_back() const
+    requires(resizable && !is_leaf && !std::is_const_v<E>)
+  {
+    const std::size_t j = size();
+    set_size(j + 1, nullptr);
+    return (*this)[j];
+  }
+
+ protected:
+  // Sets the size to m <= capacity(). Exposed values get *fill (unless fill is null); exposed
+  // children get size 0.
+  PORTABLE_FORCEINLINE_FUNCTION void set_size(const std::size_t m, const E *fill) const
+    requires(resizable)
+  {
+    PORTABLE_REQUIRE(m <= capacity(), "ragged: resize exceeds the row's capacity");
+    Index &n = this->sizes[Cur][node];
+    for (std::size_t k = n; k < m; ++k) {
+      if constexpr (is_leaf) {
+        if (fill) values[b + k] = *fill;
+      } else {
+        this->sizes[Cur + 1][b + k] = 0;
+      }
+    }
+    n = static_cast<Index>(m);
+  }
 };
 
 } // namespace ragged_detail
@@ -274,6 +361,7 @@ struct RootView : level_table<Index, Depth, U> {
     requires(sizeof...(Levels) == Depth - 1)
   PORTABLE_FORCEINLINE_FUNCTION RootView(E *v, const std::size_t n, const Levels... levels)
       : values(v), n_root(n) {
+    static_assert(!is_resizable(U), "ragged::view: caller buffers carry no row sizes");
     set_levels(std::make_integer_sequence<int, Depth - 1>{}, levels...);
   }
   // A view of T converts to a view of const T.
@@ -335,11 +423,13 @@ struct CountRow : level_table<Index, Depth, U> {
   static constexpr bool is_fill_phase = false;
   static constexpr bool is_leaf = (Cur == Depth - 1);
   static constexpr bool counts_in_memory = (Cur == Target && Target > 1);
+  static constexpr bool resizable = is_resizable(U);
   using levels_t = level_table<Index, Depth, U>;
 
   Index *counts;
   Index id;         // Cur < Target: first child; Cur == Target: this node
   Index cursor = 0; // append position (Cur == Target == 1: the count itself)
+  Index cap = 0;    // resizable rows: the largest size or reserve, which becomes the capacity
 
   PORTABLE_FORCEINLINE_FUNCTION CountRow(const levels_t &t, Index *c, const Index node)
       : levels_t(t), counts(c), id(node) {
@@ -350,8 +440,19 @@ struct CountRow : level_table<Index, Depth, U> {
 
   PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t n) {
     cursor = static_cast<Index>(n);
-    if constexpr (counts_in_memory) counts[id] = cursor;
+    if constexpr (resizable) {
+      note_capacity(cursor);
+    } else if constexpr (counts_in_memory) {
+      counts[id] = cursor;
+    }
   }
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(const std::size_t n)
+    requires(resizable)
+  {
+    note_capacity(static_cast<Index>(n));
+  }
+  // What this row adds to the count: its capacity for resizable rows, else its size.
+  PORTABLE_FORCEINLINE_FUNCTION Index counted() const { return resizable ? cap : cursor; }
 
   PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
@@ -384,9 +485,20 @@ struct CountRow : level_table<Index, Depth, U> {
   }
 
  private:
+  // A plain increment keeps the common path fast; resizable rows track the largest size or
+  // reserve instead, since their size may shrink during the build.
   PORTABLE_FORCEINLINE_FUNCTION void grow() {
     ++cursor;
-    if constexpr (counts_in_memory) ++counts[id];
+    if constexpr (resizable) {
+      note_capacity(cursor);
+    } else if constexpr (counts_in_memory) {
+      ++counts[id];
+    }
+  }
+  PORTABLE_FORCEINLINE_FUNCTION void note_capacity(const Index n) {
+    if (n > cap) cap = n;
+    if constexpr (counts_in_memory)
+      if (cap > counts[id]) counts[id] = cap;
   }
   PORTABLE_FORCEINLINE_FUNCTION auto child(const Index j) const {
     using child_t = CountRow<T, Depth, Target, Cur + 1, Index, U>;
@@ -402,12 +514,15 @@ struct CountRow : level_table<Index, Depth, U> {
 // Fill pass proxy
 // ============================================================
 
-// On a uniform level the size checks are against the width: a row may hold fewer entries
-// than the width (the rest stay uninitialized) but never more.
+// Writes are checked against the row's extent: its counted size, the width on a uniform level,
+// or the capacity with resizable rows. A row may hold fewer entries than that (the rest stay
+// uninitialized) but never more. With resizable rows the row's size is recorded as it changes;
+// children exposed by growing a row start empty.
 template <class T, int Depth, int Cur, class Index, unsigned U = 0>
 struct FillRow : NodeView<T, Depth, Cur, Index, U> {
   using base_t = NodeView<T, Depth, Cur, Index, U>;
   using base_t::is_leaf;
+  using base_t::resizable;
   using typename base_t::levels_t;
   static constexpr bool is_fill_phase = true;
 
@@ -417,11 +532,19 @@ struct FillRow : NodeView<T, Depth, Cur, Index, U> {
       : base_t(t, v, node) {}
   FillRow(const FillRow &) = delete;
   FillRow &operator=(const FillRow &) = delete;
+  // After-build operations of resizable rows; a body uses resize instead.
+  void clear() const = delete;
+  void assign(std::size_t, const T &) const = delete;
 
   PORTABLE_FORCEINLINE_FUNCTION void resize(const std::size_t n) {
-    PORTABLE_REQUIRE(n <= this->size(), "ragged::build_nd: fill pass resize exceeds counted size");
+    PORTABLE_REQUIRE(n <= this->capacity(),
+                     "ragged::build_nd: fill pass resize exceeds counted size");
     cursor = static_cast<Index>(n);
+    record();
   }
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t)
+    requires(resizable)
+  {}
 
   PORTABLE_FORCEINLINE_FUNCTION auto operator[](const std::size_t j) const
     requires(!is_leaf)
@@ -440,21 +563,32 @@ struct FillRow : NodeView<T, Depth, Cur, Index, U> {
   PORTABLE_FORCEINLINE_FUNCTION auto emplace_back()
     requires(!is_leaf)
   {
-    PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: emplace_back exceeds counted size");
+    PORTABLE_REQUIRE(cursor < this->capacity(),
+                     "ragged::build_nd: emplace_back exceeds counted size");
+    const Index j = cursor++;
+    record();
     return FillRow<T, Depth, Cur + 1, Index, U>(*this, this->values,
-                                                static_cast<Index>(this->b + cursor++));
+                                                static_cast<Index>(this->b + j));
   }
   PORTABLE_FORCEINLINE_FUNCTION void push_back(const T &v)
     requires(is_leaf)
   {
-    PORTABLE_REQUIRE(cursor < this->size(), "ragged::build_nd: push_back exceeds counted size");
+    PORTABLE_REQUIRE(cursor < this->capacity(),
+                     "ragged::build_nd: push_back exceeds counted size");
     this->values[this->b + cursor++] = v;
+    record();
   }
   template <fill_callable<T> F>
   PORTABLE_FORCEINLINE_FUNCTION void push_back(F &&f)
     requires(is_leaf)
   {
     push_back(static_cast<T>(f()));
+  }
+
+ private:
+  // Resizable rows: the size follows the cursor; values are left for the body to write.
+  PORTABLE_FORCEINLINE_FUNCTION void record() {
+    if constexpr (resizable) this->set_size(cursor, nullptr);
   }
 };
 
@@ -566,6 +700,7 @@ struct InertRow {
   InertRow &operator=(const InertRow &) = delete;
 
   PORTABLE_FORCEINLINE_FUNCTION void resize(std::size_t) {}
+  PORTABLE_FORCEINLINE_FUNCTION void reserve(std::size_t) {}
 
   PORTABLE_FORCEINLINE_FUNCTION auto operator[](std::size_t) const
     requires(!is_leaf)
@@ -621,7 +756,7 @@ struct CountSlot {
   }
   template <class Row>
   PORTABLE_FORCEINLINE_FUNCTION void finish(const std::size_t i, const Row &row) const {
-    if constexpr (Target == 1) out[i + 1] = row.cursor;
+    if constexpr (Target == 1) out[i + 1] = row.counted();
   }
 };
 
@@ -631,6 +766,7 @@ struct FillSlot {
   T *values;
 
   PORTABLE_FORCEINLINE_FUNCTION auto make_row(const std::size_t i) const {
+    if constexpr (is_resizable(U)) levels.sizes[1][i] = 0; // deeper rows start empty as exposed
     return FillRow<T, Depth, 1, Index, U>(levels, values, static_cast<Index>(i));
   }
 };
@@ -739,13 +875,14 @@ struct PassKernel {
 // Owning container: contiguous values + offsets
 // ============================================================
 
-template <class Backend, class T, int DepthDims, class Index, unsigned Uniform = 0>
+template <class Backend, class T, int DepthDims, class Index, unsigned Layout = 0>
 struct ContiguousRaggedOffsets {
   static_assert(DepthDims >= 1);
   static_assert(std::is_integral_v<Index> && std::is_unsigned_v<Index>,
                 "Index must be an unsigned integral type.");
-  static_assert((Uniform & ~((1u << DepthDims) - 2u)) == 0,
+  static_assert((Layout & ~resizable_rows & ~((1u << DepthDims) - 2u)) == 0,
                 "ragged: uniform levels must be in [1, DepthDims)");
+  static_assert(DepthDims >= 2 || !is_resizable(Layout), "ragged: a depth-1 array has no rows");
 
   template <class U>
   using vec_t = typename Backend::template vector<U>;
@@ -756,9 +893,12 @@ struct ContiguousRaggedOffsets {
   // For d = 1..DepthDims-1, node k of level d owns [offsets[d][k], offsets[d][k+1]) of the
   // next level (values at the last level). offsets[0] is unused; DepthDims == 1 keeps none.
   // All offsets are empty when n_root == 0. A uniform level d keeps no offsets: node k owns
-  // [k * widths[d], (k + 1) * widths[d]).
+  // [k * widths[d], (k + 1) * widths[d]). With resizable rows, sizes[d][k] is the size of node
+  // k of level d, and the offsets, widths, values and total_leaves describe the capacities.
+  // Copies share all of these, as Kokkos::View copies do (the Thrust backend copies them).
   std::array<vec_t<Index>, DepthDims> offsets{};
   std::array<Index, DepthDims> widths{};
+  std::array<vec_t<Index>, DepthDims> sizes{};
   vec_t<T> values{};
 
   std::size_t n_root = 0;
@@ -766,8 +906,8 @@ struct ContiguousRaggedOffsets {
 
   // The public view (view_t), cheap to copy into kernels: span<T> of all values for
   // DepthDims == 1, otherwise root[i][j]...[k]. Views alias this container's storage.
-  view_t<T, DepthDims, Index, Uniform> root() { return make_root<T>(*this); }
-  view_t<const T, DepthDims, Index, Uniform> root() const { return make_root<const T>(*this); }
+  view_t<T, DepthDims, Index, Layout> root() { return make_root<T>(*this); }
+  view_t<const T, DepthDims, Index, Layout> root() const { return make_root<const T>(*this); }
 
   // Container access, as for a nested std::vector: a[i] is root()[i] (row i, or value i at
   // DepthDims == 1), and size() / empty() count those. Host-side: on GPU backends the rows
@@ -812,10 +952,13 @@ struct ContiguousRaggedOffsets {
     if constexpr (DepthDims == 1) {
       return span<E>(v, self.total_leaves);
     } else {
-      RootView<E, DepthDims, Index, Uniform> r;
+      RootView<E, DepthDims, Index, Layout> r;
       for (int d = 1; d < DepthDims; ++d) {
         r.off[d] = Backend::raw_ptr(self.offsets[d]);
-        if constexpr (Uniform != 0) r.width[d] = self.widths[d];
+        if constexpr (has_uniform_levels(Layout)) r.width[d] = self.widths[d];
+        // A const container gives a const view, which never writes the sizes.
+        if constexpr (is_resizable(Layout))
+          r.sizes[d] = const_cast<Index *>(Backend::raw_ptr(self.sizes[d]));
       }
       r.values = v;
       r.n_root = self.n_root;
@@ -848,63 +991,69 @@ std::size_t offsets_from_counts(const Count *counts, const std::size_t n, Index 
   return total;
 }
 
-// Widths of uniform levels: uniform<2>(m) makes level 2 uniform with width m. Pass it to
-// build_nd, or to a spec object with spec.with(u) / spec.uniform<2>(m).
-template <int... Levels>
-struct uniform_t {
-  static_assert(sizeof...(Levels) >= 1);
-  static constexpr unsigned mask = uniform_levels<Levels...>;
-  std::array<std::size_t, sizeof...(Levels)> width;
+// Layout options for build_nd or a spec object: uniform<d...>(width...) makes levels d...
+// uniform with those widths, resizable makes rows resizable; combine them with |.
+template <unsigned L>
+struct shape_t {
+  static constexpr unsigned layout = L;
+  std::array<std::size_t, 32> width{}; // entry d: the width of uniform level d
 
-  template <std::size_t N>
-  constexpr void set(std::array<std::size_t, N> &w) const {
-    static_assert(((1 <= Levels && Levels < int(N)) && ...),
-                  "ragged: uniform levels must be in [1, DepthDims)");
-    std::size_t k = 0;
-    ((w[Levels] = width[k++]), ...);
+  template <unsigned L2>
+  constexpr shape_t<L | L2> operator|(const shape_t<L2> &o) const {
+    shape_t<L | L2> out;
+    for (int d = 0; d < 32; ++d)
+      out.width[d] = is_uniform_level(L, d) ? width[d] : o.width[d];
+    return out;
   }
 };
 
 template <int... Levels, class... W>
-  requires(sizeof...(Levels) == sizeof...(W) && (std::is_integral_v<W> && ...))
-constexpr uniform_t<Levels...> uniform(const W... w) {
-  return {{static_cast<std::size_t>(w)...}};
+  requires(sizeof...(Levels) >= 1 && sizeof...(Levels) == sizeof...(W) &&
+           (std::is_integral_v<W> && ...))
+constexpr shape_t<uniform_levels<Levels...>> uniform(const W... w) {
+  static_assert(((1 <= Levels && Levels < 31) && ...), "ragged: uniform levels start at 1");
+  shape_t<uniform_levels<Levels...>> out;
+  ((out.width[Levels] = static_cast<std::size_t>(w)), ...);
+  return out;
 }
 
-template <class>
-inline constexpr bool is_uniform_v = false;
-template <int... Levels>
-inline constexpr bool is_uniform_v<uniform_t<Levels...>> = true;
+inline constexpr shape_t<resizable_rows> resizable{};
 
-// One array of a build_multi call: element type, depth, index type and uniform levels, as in
-// build_nd. A spec type describes a ragged array; a spec object can also carry the widths of
-// uniform levels: spec<double, 3>{}.uniform<2>(m).
-template <class T, int DepthDims, class Index = std::size_t, unsigned Uniform = 0>
+template <class>
+inline constexpr bool is_shape_v = false;
+template <unsigned L>
+inline constexpr bool is_shape_v<shape_t<L>> = true;
+
+// One array of a build_multi call: element type, depth, index type and layout, as in
+// build_nd. A spec type describes a plain ragged array; a spec object can also carry layout
+// options: spec<double, 3>{}.uniform<2>(m), spec<double, 2>{}.resizable(), or .with(shape).
+template <class T, int DepthDims, class Index = std::size_t, unsigned Layout = 0>
 struct spec {
   using value_type = T;
   using index_type = Index;
   static constexpr int depth = DepthDims;
-  static constexpr unsigned uniform_mask = Uniform;
+  static constexpr unsigned layout = Layout;
 
   std::array<std::size_t, DepthDims> width{}; // entry d: the width of uniform level d
 
-  template <int... Levels>
-  constexpr auto with(const uniform_t<Levels...> &u) const {
-    spec<T, DepthDims, Index, Uniform | uniform_t<Levels...>::mask> out;
-    out.width = width;
-    u.set(out.width);
+  template <unsigned L>
+  constexpr auto with(const shape_t<L> &shape) const {
+    spec<T, DepthDims, Index, Layout | L> out; // the array type checks the levels
+    for (int d = 0; d < DepthDims; ++d)
+      out.width[d] = is_uniform_level(L, d) ? shape.width[d] : width[d];
     return out;
   }
   template <int... Levels, class... W>
   constexpr auto uniform(const W... w) const {
     return with(::ragged_detail::uniform<Levels...>(w...));
   }
+  constexpr auto resizable() const { return with(::ragged_detail::resizable); }
 };
 
 template <class>
 inline constexpr bool is_spec_v = false;
-template <class T, int DepthDims, class Index, unsigned Uniform>
-inline constexpr bool is_spec_v<spec<T, DepthDims, Index, Uniform>> = true;
+template <class T, int DepthDims, class Index, unsigned Layout>
+inline constexpr bool is_spec_v<spec<T, DepthDims, Index, Layout>> = true;
 
 // f(i) for i in [0, n): in order on the host for sequential backends, else on the backend.
 template <class Backend, class F, class Exec>
@@ -923,7 +1072,7 @@ struct ArrayBuilder {
   using T = typename Spec::value_type;
   using Index = typename Spec::index_type;
   static constexpr int depth = Spec::depth;
-  static constexpr unsigned U = Spec::uniform_mask;
+  static constexpr unsigned U = Spec::layout;
   using out_t = ContiguousRaggedOffsets<Backend, T, depth, Index, U>;
 
   // Depth 1 on a sequential backend uses the exact-allocation path (see "Depth-1 count / fill
@@ -953,13 +1102,16 @@ struct ArrayBuilder {
   std::array<vec_t<Index>, rows_depth> offsets{};
   vec_t<T> values{};
   level_table<Index, rows_depth, U> levels{}; // the offsets so far, and the uniform widths
+  std::array<vec_t<Index>, rows_depth> sizes{};  // resizable rows: one size per node and level
+  std::array<std::size_t, rows_depth> nodes{};   // nodes on each level, once known
   std::size_t n_nodes; // nodes on `level`; the number of leaves once level == rows_depth
   int level = 1;
   std::size_t pos = 0; // running position of the sequential depth-1 path
 
   ArrayBuilder(const std::size_t n_root, const Spec &s) : n_nodes(n_root) {
     require_fits<Index>(n_root);
-    if constexpr (U != 0) {
+    nodes[1] = n_root;
+    if constexpr (has_uniform_levels(U)) {
       for (int d = 1; d < rows_depth; ++d) {
         if (!is_uniform_level(U, d)) continue;
         require_fits<Index>(s.width[d]);
@@ -971,12 +1123,13 @@ struct ArrayBuilder {
   // Steps n_nodes down through uniform levels until it counts the nodes of level d. Ragged
   // levels are always counted before this is reached, so only uniform levels are crossed.
   void advance_to(const int d) {
-    if constexpr (U != 0) {
+    if constexpr (has_uniform_levels(U)) {
       for (; level < d; ++level) {
         const std::size_t w = levels.width[level];
         PORTABLE_ALWAYS_REQUIRE(w == 0 || n_nodes <= (std::numeric_limits<Index>::max)() / w,
                                 "ragged::build_nd: Index type is too narrow for this ragged array");
         n_nodes *= w;
+        if (level + 1 < rows_depth) nodes[level + 1] = n_nodes;
       }
     }
   }
@@ -1027,6 +1180,7 @@ struct ArrayBuilder {
     n_nodes = Backend::inclusive_scan(offsets[L], exec);
     levels.off[L] = Backend::raw_ptr(offsets[L]);
     require_fits<Index>(n_nodes);
+    if constexpr (L + 1 < rows_depth) nodes[L + 1] = n_nodes;
     level = L + 1;
   }
 
@@ -1034,6 +1188,12 @@ struct ArrayBuilder {
   auto fill_slot() {
     advance_to(rows_depth);
     Backend::resize(values, n_nodes);
+    if constexpr (is_resizable(U)) {
+      for (int d = 1; d < rows_depth; ++d) {
+        Backend::resize(sizes[d], nodes[d]);
+        levels.sizes[d] = Backend::raw_ptr(sizes[d]);
+      }
+    }
     if constexpr (seq_flat) {
       pos = 0;
       return SeqFillSlot<T>{Backend::raw_ptr(values), &pos, n_nodes};
@@ -1052,7 +1212,8 @@ struct ArrayBuilder {
     out.values = std::move(values);
     if constexpr (depth >= 2) {
       out.offsets = std::move(offsets);
-      if constexpr (U != 0)
+      out.sizes = std::move(sizes);
+      if constexpr (has_uniform_levels(U))
         for (int d = 1; d < depth; ++d)
           out.widths[d] = levels.width[d];
     }
@@ -1124,16 +1285,17 @@ typename ArrayBuilder<Backend, Spec>::out_t build_nd_impl(const std::size_t n_ro
 // fill pass, into new values of type V laid out like `like`. The result shares like's offsets
 // where container copies share storage (std and Kokkos backends; the Thrust backend copies
 // them). Rows may hold fewer entries than like's rows, never more; the rest stay uninitialized.
-template <class V, class Backend, class T, int DepthDims, class Index, unsigned Uniform,
+template <class V, class Backend, class T, int DepthDims, class Index, unsigned Layout,
           class Body, class Exec>
-ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Uniform>
-refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uniform> &like,
+ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Layout>
+refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &like,
                  const Body &body, Exec exec) {
   static_assert(DepthDims >= 2, "ragged::refill_like: a depth-1 array keeps no row boundaries");
+  static_assert(!is_resizable(Layout), "ragged::refill_like: rows are resizable; compact first");
   static_assert(
-      std::is_invocable_v<const Body &, std::size_t, FillRow<V, DepthDims, 1, Index, Uniform> &>,
+      std::is_invocable_v<const Body &, std::size_t, FillRow<V, DepthDims, 1, Index, Layout> &>,
       "ragged::refill_like: body must be invocable as body(size_t, row).");
-  ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Uniform> out;
+  ContiguousRaggedOffsets<Backend, V, DepthDims, Index, Layout> out;
   out.n_root = like.n_root;
   out.total_leaves = like.total_leaves;
   out.offsets = like.offsets;
@@ -1143,8 +1305,53 @@ refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uni
   Backend::resize(out.values, out.total_leaves);
   // root() is a view, and a view is its level table (offsets and widths) plus the values.
   run_pass<Backend>(out.n_root, body, exec,
-                    FillSlot<V, DepthDims, Index, Uniform>{out.root(), out.values_ptr()});
+                    FillSlot<V, DepthDims, Index, Layout>{out.root(), out.values_ptr()});
   return out;
+}
+
+// Resizable rows: clear_all empties every row (the roots stay); compact builds the ordinary
+// array of exactly the visible entries.
+template <class Index>
+struct ClearRoots {
+  Index *sizes;
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i) const { sizes[i] = 0; }
+};
+
+template <class Backend, class T, int DepthDims, class Index, unsigned Layout, class Exec>
+void clear_all_impl(ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &a,
+                    Exec exec) {
+  static_assert(is_resizable(Layout), "ragged::clear_all: rows are not resizable");
+  for_each_root<Backend>(a.n_root, ClearRoots<Index>{Backend::raw_ptr(a.sizes[1])}, exec);
+}
+
+// Body of compact(): copies root i's visible entries, level by level.
+template <class View>
+struct CopyVisible {
+  View src;
+
+  template <class Row>
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t i, Row &row) const {
+    copy(src[i], row);
+  }
+  template <class Src, class Row>
+  PORTABLE_INLINE_FUNCTION static void copy(const Src &from, Row &to) {
+    for (std::size_t j = 0; j < from.size(); ++j) {
+      if constexpr (Src::is_leaf) {
+        to.push_back([&] { return from[j]; });
+      } else {
+        auto child = to.emplace_back();
+        copy(from[j], child);
+      }
+    }
+  }
+};
+
+template <class Backend, class T, int DepthDims, class Index, unsigned Layout, class Exec>
+ContiguousRaggedOffsets<Backend, T, DepthDims, Index>
+compact_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &a, Exec exec) {
+  static_assert(DepthDims >= 2, "ragged::compact: a depth-1 array has no rows");
+  return build_nd_impl<Backend>(a.n_root, spec<T, DepthDims, Index>{},
+                                CopyVisible<decltype(a.root())>{a.root()}, exec);
 }
 
 // Per-node counts for each ragged level of build_from_counts, in level order; counts(p1, p2)
@@ -1216,33 +1423,40 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
 } // namespace ragged_detail
 
 // Public names of a backend namespace: span, view, offsets_from_counts, only_fill, is_fill_v,
-// ContiguousRagged, build_nd, uniform_levels, uniform, spec, build_multi, refill_like, counts
-// and build_from_counts.
+// ContiguousRagged, build_nd, uniform_levels, resizable_rows, uniform, resizable, spec,
+// build_multi, refill_like, clear_all, compact, counts and build_from_counts.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
   template <class T>                                                                           \
   using span = ::ragged_detail::span<T>;                                                       \
                                                                                                \
-  template <class T, int DepthDims, class Index = std::size_t, unsigned Uniform = 0>           \
-  using view = ::ragged_detail::view_t<T, DepthDims, Index, Uniform>;                          \
+  template <class T, int DepthDims, class Index = std::size_t, unsigned Layout = 0>            \
+  using view = ::ragged_detail::view_t<T, DepthDims, Index, Layout>;                           \
   using ::ragged_detail::offsets_from_counts;                                                  \
                                                                                                \
   using ::ragged_detail::only_fill;                                                            \
   using ::ragged_detail::is_fill_v;                                                            \
                                                                                                \
   using ::ragged_detail::uniform_levels;                                                       \
+  using ::ragged_detail::resizable_rows;                                                       \
   using ::ragged_detail::uniform;                                                              \
+  using ::ragged_detail::resizable;                                                            \
                                                                                                \
   template <class T, int DepthDims, class Index = std::size_t,                                 \
-            class Exec = detail::default_exec, unsigned Uniform = 0>                           \
+            class Exec = detail::default_exec, unsigned Layout = 0>                            \
   using ContiguousRagged = ::ragged_detail::ContiguousRaggedOffsets<detail::backend_for<Exec>, \
                                                                     T, DepthDims, Index,       \
-                                                                    Uniform>;                  \
+                                                                    Layout>;                   \
+                                                                                               \
+  namespace detail {                                                                           \
+  template <class Backend, class Exec>                                                         \
+  inline constexpr bool built_with_v = std::is_same_v<Backend, backend_for<Exec>>;            \
+  }                                                                                            \
                                                                                                \
   template <class T, int DepthDims, class Index = std::size_t,                                 \
             class Exec = detail::default_exec, class Body>                                     \
-    requires(!::ragged_detail::is_uniform_v<Body>)                                             \
+    requires(!::ragged_detail::is_shape_v<Body>)                                               \
   auto build_nd(const std::size_t n_root, const Body &body, const Exec &exec = Exec{})         \
       -> ContiguousRagged<T, DepthDims, Index, Exec> {                                         \
     return ::ragged_detail::build_nd_impl<detail::backend_for<Exec>>(                          \
@@ -1250,12 +1464,12 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
   }                                                                                            \
                                                                                                \
   template <class T, int DepthDims, class Index = std::size_t,                                 \
-            class Exec = detail::default_exec, int... Levels, class Body>                      \
-  auto build_nd(const std::size_t n_root, const ::ragged_detail::uniform_t<Levels...> &u,      \
+            class Exec = detail::default_exec, unsigned L, class Body>                         \
+  auto build_nd(const std::size_t n_root, const ::ragged_detail::shape_t<L> &shape,            \
                 const Body &body, const Exec &exec = Exec{})                                   \
-      -> ContiguousRagged<T, DepthDims, Index, Exec, ::ragged_detail::uniform_levels<Levels...>> { \
+      -> ContiguousRagged<T, DepthDims, Index, Exec, L> {                                      \
     return ::ragged_detail::build_nd_impl<detail::backend_for<Exec>>(                          \
-        n_root, ::ragged_detail::spec<T, DepthDims, Index>{}.with(u), body, exec);             \
+        n_root, ::ragged_detail::spec<T, DepthDims, Index>{}.with(shape), body, exec);         \
   }                                                                                            \
                                                                                                \
   template <class T, int DepthDims, class Index = std::size_t>                                 \
@@ -1266,8 +1480,8 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
   auto build_multi(const std::size_t n_root, const Body &body, const Exec &exec = Exec{})      \
       -> std::tuple<ContiguousRagged<typename Specs::value_type, Specs::depth,                 \
                                      typename Specs::index_type, Exec>...> {                   \
-    static_assert(((Specs::uniform_mask == 0) && ...),                                         \
-                  "ragged::build_multi: pass spec objects for arrays with uniform levels");    \
+    static_assert(((Specs::layout == 0) && ...),                                               \
+                  "ragged::build_multi: pass spec objects for arrays with layout options");    \
     return ::ragged_detail::build_multi_impl<detail::backend_for<Exec>>(n_root, body, exec,    \
                                                                         Specs{}...);           \
   }                                                                                            \
@@ -1281,14 +1495,33 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
   }                                                                                            \
                                                                                                \
   template <class V = void, class Backend, class T, int DepthDims, class Index,                \
-            unsigned Uniform, class Body, class Exec = detail::default_exec>                   \
+            unsigned Layout, class Body, class Exec = detail::default_exec>                    \
   auto refill_like(                                                                            \
-      const ::ragged_detail::ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uniform> &like, \
+      const ::ragged_detail::ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &like, \
       const Body &body, const Exec &exec = Exec{}) {                                           \
-    static_assert(std::is_same_v<Backend, detail::backend_for<Exec>>,                          \
+    static_assert(detail::built_with_v<Backend, Exec>,                                         \
                   "ragged::refill_like: pass the execution argument the array was built with"); \
     return ::ragged_detail::refill_like_impl<std::conditional_t<std::is_void_v<V>, T, V>>(     \
         like, body, exec);                                                                     \
+  }                                                                                            \
+                                                                                               \
+  template <class Backend, class T, int DepthDims, class Index, unsigned Layout,               \
+            class Exec = detail::default_exec>                                                 \
+  void clear_all(::ragged_detail::ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &a, \
+                 const Exec &exec = Exec{}) {                                                  \
+    static_assert(detail::built_with_v<Backend, Exec>,                                         \
+                  "ragged::clear_all: pass the execution argument the array was built with");  \
+    ::ragged_detail::clear_all_impl(a, exec);                                                  \
+  }                                                                                            \
+                                                                                               \
+  template <class Backend, class T, int DepthDims, class Index, unsigned Layout,               \
+            class Exec = detail::default_exec>                                                 \
+  auto compact(                                                                                \
+      const ::ragged_detail::ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Layout> &a, \
+      const Exec &exec = Exec{}) {                                                             \
+    static_assert(detail::built_with_v<Backend, Exec>,                                         \
+                  "ragged::compact: pass the execution argument the array was built with");    \
+    return ::ragged_detail::compact_impl(a, exec);                                             \
   }                                                                                            \
                                                                                                \
   using ::ragged_detail::counts;                                                               \

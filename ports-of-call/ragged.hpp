@@ -16,6 +16,8 @@
 //   * ragged::refill_like<V>(existing, body [, exec]): new values over an existing array's shape
 //   * ragged::build_from_counts<T,DepthDims,Index>(n_root, counts, body [, exec]): known row sizes
 //   * ragged::threaded (std backend only): execution argument that opts in to OpenMP threads
+//   * resizable rows: ragged::build_nd<T,DepthDims>(n_root, ragged::resizable, body);
+//     ragged::clear_all(a), ragged::compact(a)
 //   * uniform levels: ragged::build_nd<T,DepthDims>(n_root, ragged::uniform<d...>(width...), body),
 //     ragged::build_multi(n_root, body, ragged::spec<T,DepthDims>{}.uniform<d...>(width...)...)
 //   * ragged::only_fill(row, lambda)

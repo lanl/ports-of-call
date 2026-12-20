@@ -1341,3 +1341,144 @@ TEST_CASE("ragged build_from_counts runs the body once per root", "[ragged][coun
   REQUIRE(offsets_host(rag, 1) == std::vector<std::size_t>{0, 3, 3, 5, 6});
 }
 #endif
+
+TEST_CASE("ragged resizable rows", "[ragged][resizable]") {
+  constexpr std::size_t n_root = 23, cap = 4; // n_a(i) <= cap
+
+  SECTION("depth 2: built sizes, then shrink, grow back and clear within the capacity") {
+    auto rag = ragged::build_nd<double, 2>(
+        n_root, ragged::resizable, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.reserve(cap);
+          for (std::size_t j = 0; j < n_a(i); ++j)
+            row.push_back(val(i, j));
+        });
+    static_assert(std::is_same_v<decltype(rag),
+                                 ragged::ContiguousRagged<double, 2, std::size_t,
+                                                          ragged::detail::default_exec,
+                                                          ragged::resizable_rows>>);
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged resizable depth 2", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          const auto row = root[i];
+          if (row.size() != n_a(i) || row.capacity() != cap) ++fail;
+          for (std::size_t j = 0; j < row.size(); ++j)
+            if (row[j] != val(i, j)) ++fail;
+          row.resize(1); // a value exposed by growing an empty row is T{}
+          row.resize(3, -1.0);
+          if (row.size() != 3 || row[0] != (n_a(i) > 0 ? val(i, 0) : 0.0) || row[1] != -1.0 ||
+              row[2] != -1.0)
+            ++fail;
+          row.clear();
+          row.push_back(7.0);
+          if (row.size() != 1 || row[0] != 7.0) ++fail;
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+
+    const auto c = ragged::compact(rag);
+    static_assert(std::is_same_v<decltype(c), const ragged::ContiguousRagged<double, 2>>);
+    std::vector<std::size_t> off(n_root + 1);
+    for (std::size_t i = 0; i <= n_root; ++i)
+      off[i] = i;
+    REQUIRE(offsets_host(c, 1) == off);
+    REQUIRE(to_host(c.values_ptr(), c.total_leaves) == std::vector<double>(n_root, 7.0));
+
+#ifdef RAGGED_TEST_HOST_VALUES
+    // Copies share the sizes, as they share the values.
+    auto copy = rag;
+    copy[0].clear();
+    REQUIRE(rag[0].empty());
+#endif
+    ragged::clear_all(rag);
+    const auto cleared = ragged::compact(rag);
+    REQUIRE(cleared.total_leaves == 0);
+    REQUIRE(offsets_host(cleared, 1) == std::vector<std::size_t>(n_root + 1, 0));
+    REQUIRE(rag.total_leaves == n_root * cap); // the capacity layout is unchanged
+  }
+
+  SECTION("depth 3: children exposed by growing a row start empty") {
+    auto rag = ragged::build_nd<double, 3>(
+        n_root, ragged::resizable, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          row.reserve(cap);
+          for (std::size_t j = 0; j < n_a(i); ++j) {
+            auto child = row.emplace_back();
+            child.reserve(cap);
+            for (std::size_t k = 0; k < n_b(i, j); ++k)
+              child.push_back(val(i, j, k));
+          }
+        });
+    const auto root = rag.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged resizable depth 3", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          const auto row = root[i];
+          if (row.size() != n_a(i)) ++fail;
+          for (std::size_t j = 0; j < row.size(); ++j) {
+            if (row[j].size() != n_b(i, j) || row[j].capacity() != cap) ++fail;
+            for (std::size_t k = 0; k < row[j].size(); ++k)
+              if (row[j][k] != val(i, j, k)) ++fail;
+          }
+          row.clear();
+          row.resize(row.capacity());
+          for (std::size_t j = 0; j < row.size(); ++j)
+            if (!row[j].empty()) ++fail;
+          if (n_a(i) > 0) { // child 0 was built, so its capacity is cap
+            row[0].resize(2, 2.0);
+            if (row[0].size() != 2 || row[0][1] != 2.0) ++fail;
+          }
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+    const auto c = ragged::compact(rag);
+    std::vector<std::size_t> off(n_root + 1);
+    for (std::size_t i = 0; i <= n_root; ++i)
+      off[i] = i * cap;
+    REQUIRE(offsets_host(c, 1) == off);
+    std::size_t grown = 0;
+    for (std::size_t i = 0; i < n_root; ++i)
+      grown += (n_a(i) > 0);
+    REQUIRE(c.total_leaves == 2 * grown);
+  }
+
+  SECTION("depth 4 with a uniform last level, and build_multi") {
+    auto [tree, rows] = ragged::build_multi(
+        n_root,
+        PORTABLE_LAMBDA(std::size_t i, auto &rt, auto &rr) {
+          auto leaf = rt.emplace_back().emplace_back();
+          leaf.push_back(val(i, 0));
+          rr.reserve(2);
+        },
+        ragged::spec<double, 4>{}.uniform<3>(2).resizable(),
+        ragged::spec<double, 2>{}.resizable());
+    const auto root = tree.root();
+    const auto rroot = rows.root();
+    int nfail = 0;
+    portableReduce(
+        "ragged resizable depth 4", 0, int(n_root),
+        PORTABLE_LAMBDA(const int ii, int &fail) {
+          const std::size_t i = ii;
+          const auto leaf = root[i][0][0];
+          if (root[i].size() != 1 || leaf.size() != 1 || leaf.capacity() != 2 ||
+              leaf[0] != val(i, 0))
+            ++fail;
+          leaf.push_back(1.0);
+          if (leaf.size() != 2 || leaf[1] != 1.0) ++fail;
+          if (!rroot[i].empty() || rroot[i].capacity() != 2) ++fail;
+        },
+        nfail);
+    REQUIRE(nfail == 0);
+    REQUIRE(ragged::compact(tree).total_leaves == 2 * n_root);
+  }
+
+  SECTION("no roots") {
+    auto rag = ragged::build_nd<double, 3>(0, ragged::resizable,
+                                           PORTABLE_LAMBDA(std::size_t, auto &) {});
+    ragged::clear_all(rag);
+    REQUIRE(ragged::compact(rag).n_root == 0);
+  }
+}
