@@ -28,6 +28,12 @@
 //   type) laid out like an existing array of depth >= 2, in a single fill pass that reuses its
 //   offsets: the shape is never recounted.
 //
+//   build_from_counts<T, DepthDims>(n_root, counts, body [, exec]) builds from known row sizes:
+//   `counts` points at the n_root per-row counts, or is counts(per_level...) with one array per
+//   level (each covering every node of its level, in order). The body runs once, as a fill
+//   pass; rows start at their counted size, so row[j] works without a resize, and a row may
+//   be left with fewer values than its count.
+//
 // The body runs once per ragged level to count (DepthDims - 1 times when no level is uniform,
 // once at depth 1, not at all when every level is uniform; for build_multi, as many times as
 // the array with the most ragged levels needs) and once more to fill values, so it must be
@@ -703,6 +709,24 @@ POC_ALWAYS_INLINE void run_root_host(const Body &body, const std::size_t i, cons
   }
 }
 
+// Copies per-node counts into the entries of an offsets array before its scan:
+// out[0] = 0 and out[k + 1] = counts[k], for k in [0, n).
+template <class Index, class Count>
+struct CountsToOffsets {
+  const Count *counts;
+  Index *out;
+
+  PORTABLE_INLINE_FUNCTION void operator()(const std::size_t k) const {
+    if (k == 0) {
+      out[0] = 0;
+    } else {
+      if constexpr (std::is_signed_v<Count>)
+        PORTABLE_REQUIRE(counts[k - 1] >= 0, "ragged::build_from_counts: negative count");
+      out[k] = static_cast<Index>(counts[k - 1]);
+    }
+  }
+};
+
 template <class Body, class Pack>
 struct PassKernel {
   Body body;
@@ -882,6 +906,17 @@ inline constexpr bool is_spec_v = false;
 template <class T, int DepthDims, class Index, unsigned Uniform>
 inline constexpr bool is_spec_v<spec<T, DepthDims, Index, Uniform>> = true;
 
+// f(i) for i in [0, n): in order on the host for sequential backends, else on the backend.
+template <class Backend, class F, class Exec>
+void for_each_root(const std::size_t n, const F &f, Exec exec) {
+  if constexpr (is_sequential_v<Backend>) {
+    for (std::size_t i = 0; i < n; ++i)
+      f(i);
+  } else {
+    Backend::for_each_index(n, f, exec);
+  }
+}
+
 // Host-side build state of one array.
 template <class Backend, class Spec>
 struct ArrayBuilder {
@@ -968,13 +1003,31 @@ struct ArrayBuilder {
       constexpr int L = counted_level(P);
       if constexpr (seq_flat) {
         n_nodes = pos;
+        level = L + 1;
       } else {
-        n_nodes = Backend::inclusive_scan(offsets[L], exec);
-        levels.off[L] = Backend::raw_ptr(offsets[L]);
+        scan_level<L>(exec);
       }
-      require_fits<Index>(n_nodes);
-      level = L + 1;
     }
+  }
+
+  // Level L from per-node counts instead of a count pass.
+  template <int L, class Count, class Exec>
+  void set_counts(const Count *counts, Exec exec) {
+    static_assert(!seq_flat && !is_uniform_level(U, L));
+    advance_to(L);
+    Backend::resize(offsets[L], n_nodes + 1);
+    for_each_root<Backend>(n_nodes + 1,
+                           CountsToOffsets<Index, Count>{counts, Backend::raw_ptr(offsets[L])}, exec);
+    scan_level<L>(exec);
+  }
+
+  // Scans level L's counts into offsets; n_nodes becomes the node count of level L + 1.
+  template <int L, class Exec>
+  void scan_level(Exec exec) {
+    n_nodes = Backend::inclusive_scan(offsets[L], exec);
+    levels.off[L] = Backend::raw_ptr(offsets[L]);
+    require_fits<Index>(n_nodes);
+    level = L + 1;
   }
 
   // Allocates the values (once, exactly) and returns the fill-pass slot.
@@ -1094,6 +1147,49 @@ refill_like_impl(const ContiguousRaggedOffsets<Backend, T, DepthDims, Index, Uni
   return out;
 }
 
+// Per-node counts for each ragged level of build_from_counts, in level order; counts(p1, p2)
+// for depth 3. Each array is read where the backend runs (device memory on GPU backends).
+template <class... Count>
+struct counts_t {
+  std::tuple<const Count *...> per_level;
+};
+
+template <class... Count>
+constexpr counts_t<Count...> counts(const Count *...per_level) {
+  return {{per_level...}};
+}
+
+// Builds from known row sizes: the counts are scanned into offsets level by level, and the
+// body runs once per root, as a fill pass, with every row already at its counted size.
+template <class Backend, class T, int DepthDims, class Index, class... Count, class Body,
+          class Exec>
+ContiguousRaggedOffsets<Backend, T, DepthDims, Index>
+build_from_counts_impl(const std::size_t n_root, const counts_t<Count...> &c, const Body &body,
+                       Exec exec) {
+  if constexpr (DepthDims == 1) {
+    // The depth-2 rows, keeping only their values.
+    auto rows = build_from_counts_impl<Backend, T, 2, Index>(n_root, c, body, exec);
+    ContiguousRaggedOffsets<Backend, T, 1, Index> out;
+    out.values = std::move(rows.values);
+    out.n_root = rows.n_root;
+    out.total_leaves = rows.total_leaves;
+    return out;
+  } else {
+    static_assert(sizeof...(Count) == DepthDims - 1,
+                  "ragged::build_from_counts: pass one counts array per level");
+    static_assert(
+        std::is_invocable_v<const Body &, std::size_t, FillRow<T, DepthDims, 1, Index> &>,
+        "ragged::build_from_counts: body must be invocable as body(size_t, row).");
+    ArrayBuilder<Backend, spec<T, DepthDims, Index>> a(n_root, {});
+    if (n_root == 0) return a.result(0);
+    [&]<std::size_t... L>(std::index_sequence<L...>) {
+      (a.template set_counts<int(L) + 1>(std::get<L>(c.per_level), exec), ...);
+    }(std::make_index_sequence<DepthDims - 1>{});
+    run_pass<Backend>(n_root, body, exec, a.fill_slot());
+    return a.result(n_root);
+  }
+}
+
 // build_multi(n_root, body, spec_objects... [, exec]): the trailing argument is the execution
 // argument unless it is a spec.
 template <template <class> class BackendFor, class DefaultExec, class Body, class... Args>
@@ -1120,7 +1216,8 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
 } // namespace ragged_detail
 
 // Public names of a backend namespace: span, view, offsets_from_counts, only_fill, is_fill_v,
-// ContiguousRagged, build_nd, uniform_levels, uniform, spec, build_multi and refill_like.
+// ContiguousRagged, build_nd, uniform_levels, uniform, spec, build_multi, refill_like, counts
+// and build_from_counts.
 // Exec is the backend's execution argument (Kokkos execution space, Thrust stream, or ignored
 // by the std backend); backends whose Backend does not depend on it map every Exec to one type.
 #define RAGGED_DETAIL_DEFINE_BACKEND_API()                                                     \
@@ -1192,4 +1289,20 @@ auto build_multi_from_args(const std::size_t n_root, const Body &body, const Arg
                   "ragged::refill_like: pass the execution argument the array was built with"); \
     return ::ragged_detail::refill_like_impl<std::conditional_t<std::is_void_v<V>, T, V>>(     \
         like, body, exec);                                                                     \
+  }                                                                                            \
+                                                                                               \
+  using ::ragged_detail::counts;                                                               \
+                                                                                               \
+  template <class T, int DepthDims, class Index = std::size_t,                                 \
+            class Exec = detail::default_exec, class Counts, class Body>                       \
+  auto build_from_counts(const std::size_t n_root, const Counts &c, const Body &body,          \
+                         const Exec &exec = Exec{})                                            \
+      -> ContiguousRagged<T, DepthDims, Index, Exec> {                                         \
+    if constexpr (std::is_pointer_v<Counts>) {                                                 \
+      return ::ragged_detail::build_from_counts_impl<detail::backend_for<Exec>, T, DepthDims,  \
+                                                     Index>(n_root, counts(c), body, exec);    \
+    } else {                                                                                   \
+      return ::ragged_detail::build_from_counts_impl<detail::backend_for<Exec>, T, DepthDims,  \
+                                                     Index>(n_root, c, body, exec);            \
+    }                                                                                          \
   }

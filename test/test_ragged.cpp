@@ -1246,3 +1246,98 @@ TEST_CASE("ragged arrays work in code written for nested std::vector", "[ragged]
   REQUIRE(flat.root()[0] == -3.0);
 #endif
 }
+
+// A copy of host data in backend memory (device memory on GPU backends), freed on scope exit.
+template <class U>
+struct backend_copy {
+  U *p = nullptr;
+  explicit backend_copy(const std::vector<U> &h) {
+    if (h.empty()) return;
+    p = static_cast<U *>(PORTABLE_MALLOC(h.size() * sizeof(U)));
+    portableCopyToDevice(p, h.data(), h.size() * sizeof(U));
+  }
+  ~backend_copy() {
+    if (p) PORTABLE_FREE(p);
+  }
+  backend_copy(const backend_copy &) = delete;
+  backend_copy &operator=(const backend_copy &) = delete;
+};
+
+TEST_CASE("ragged build_from_counts", "[ragged][counts]") {
+  constexpr std::size_t n_root = 31;
+  std::vector<std::uint32_t> per_root(n_root);
+  std::vector<int> per_child;
+  for (std::size_t i = 0; i < n_root; ++i) {
+    per_root[i] = std::uint32_t(n_a(i));
+    for (std::size_t j = 0; j < n_a(i); ++j)
+      per_child.push_back(int(n_b(i, j)));
+  }
+  const backend_copy<std::uint32_t> d_root(per_root);
+  const backend_copy<int> d_child(per_child);
+
+  SECTION("depth 2: rows start at their counted size") {
+    auto rag = ragged::build_from_counts<double, 2>(
+        n_root, d_root.p, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < row.size(); ++j)
+            row[j] = val(i, j);
+        });
+    check_depth2(rag, n_root);
+  }
+  SECTION("depth 2: a row may hold fewer values than its count") {
+    auto rag = ragged::build_from_counts<double, 2>(
+        n_root, d_root.p, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          if (n_a(i) > 0) row.push_back(val(i, 0));
+        });
+    const auto vals = to_host(rag.values_ptr(), rag.total_leaves);
+    const auto off = offsets_host(rag, 1);
+    for (std::size_t i = 0; i < n_root; ++i)
+      if (n_a(i) > 0) REQUIRE(vals[off[i]] == val(i, 0));
+  }
+  SECTION("depth 3, one counts array per level") {
+    auto rag = ragged::build_from_counts<double, 3>(
+        n_root, ragged::counts(d_root.p, d_child.p), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < row.size(); ++j) {
+            auto child = row[j];
+            for (std::size_t k = 0; k < child.size(); ++k)
+              child[k] = val(i, j, k);
+          }
+        });
+    check_depth3(rag, n_root);
+  }
+  SECTION("depth 1") {
+    auto flat = ragged::build_from_counts<double, 1>(
+        n_root, d_root.p, PORTABLE_LAMBDA(std::size_t i, auto &row) {
+          for (std::size_t j = 0; j < row.size(); ++j)
+            row[j] = val(i, j);
+        });
+    REQUIRE(to_host(flat.values_ptr(), flat.total_leaves) == expected_rows(n_root));
+  }
+  SECTION("no roots, and a level with no nodes") {
+    auto none = ragged::build_from_counts<double, 2>(0, d_root.p,
+                                                     PORTABLE_LAMBDA(std::size_t, auto &) {});
+    REQUIRE(none.n_root == 0);
+    REQUIRE(none.total_leaves == 0);
+    const backend_copy<int> zeros(std::vector<int>(n_root, 0));
+    auto empty = ragged::build_from_counts<double, 3>(
+        n_root, ragged::counts(zeros.p, d_child.p), PORTABLE_LAMBDA(std::size_t, auto &) {});
+    REQUIRE(offsets_host(empty, 1) == std::vector<std::size_t>(n_root + 1, 0));
+    REQUIRE(offsets_host(empty, 2) == std::vector<std::size_t>{0});
+    REQUIRE(empty.total_leaves == 0);
+  }
+}
+
+#ifdef PORTABILITY_STRATEGY_NONE
+TEST_CASE("ragged build_from_counts runs the body once per root", "[ragged][counts]") {
+  const std::vector<int> per_root{3, 0, 2, 1};
+  std::size_t calls = 0;
+  std::size_t *pcalls = &calls;
+  auto rag = ragged::build_from_counts<double, 2>(
+      per_root.size(), per_root.data(), PORTABLE_LAMBDA(std::size_t i, auto &row) {
+        ++*pcalls;
+        for (std::size_t j = 0; j < row.size(); ++j)
+          row[j] = val(i, j);
+      });
+  REQUIRE(calls == per_root.size());
+  REQUIRE(offsets_host(rag, 1) == std::vector<std::size_t>{0, 3, 3, 5, 6});
+}
+#endif
