@@ -1482,3 +1482,27 @@ TEST_CASE("ragged resizable rows", "[ragged][resizable]") {
     REQUIRE(ragged::compact(rag).n_root == 0);
   }
 }
+
+#if defined(PORTABILITY_STRATEGY_NONE) && defined(_OPENMP)
+#include <omp.h>
+TEST_CASE("ragged threaded runs small passes on the calling thread", "[ragged][threaded]") {
+  const auto threaded_calls = [](const std::size_t n_root, const ragged::threaded exec) {
+    std::atomic<std::size_t> in_parallel = 0;
+    std::atomic<std::size_t> *p = &in_parallel;
+    auto rows = ragged::build_nd<double, 2>(
+        n_root,
+        [=](std::size_t i, auto &row) {
+          if (omp_in_parallel()) ++*p;
+          row.push_back(val(i, 0));
+        },
+        exec);
+    REQUIRE(rows.total_leaves == n_root);
+    return in_parallel.load();
+  };
+  REQUIRE(ragged::threaded{}.serial_below == 512 * std::size_t(omp_get_max_threads()));
+  REQUIRE(threaded_calls(100, ragged::threaded{}) == 0);
+  // A team of one thread is not "in parallel", so this needs more than one thread.
+  if (omp_get_max_threads() > 1)
+    REQUIRE(threaded_calls(100, ragged::threaded{.serial_below = 0}) > 0);
+}
+#endif

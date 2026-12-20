@@ -38,8 +38,17 @@
 
 namespace ragged_std {
 
-// Opt-in execution argument: run on OpenMP threads (sequentially without OpenMP).
-struct threaded {};
+// Opt-in execution argument: run on OpenMP threads (sequentially without OpenMP). A pass over
+// fewer than serial_below items (roots, or the entries of a scan) runs on the calling thread,
+// since starting the threads would cost more than it saves. The default, 512 per available
+// thread, suits cheap bodies; lower it for expensive ones.
+struct threaded {
+#ifdef _OPENMP
+  std::size_t serial_below = 512 * static_cast<std::size_t>(omp_get_max_threads());
+#else
+  std::size_t serial_below = 0;
+#endif
+};
 
 namespace detail {
 
@@ -105,7 +114,7 @@ struct backend_std {
 
   // Sums in size_t, so the total is exact even if it overflows Index.
   template <class Vec, class Exec>
-  static std::size_t inclusive_scan(Vec &v, const Exec &) {
+  static std::size_t inclusive_scan(Vec &v, [[maybe_unused]] const Exec &exec) {
     using I = typename Vec::value_type;
     auto *p = v.data();
     const std::size_t n = v.size();
@@ -114,7 +123,7 @@ struct backend_std {
       // Two passes over one contiguous chunk per thread: chunk sums, then the scan of each
       // chunk starting from the sum of the chunks before it.
       std::vector<std::size_t> part;
-#pragma omp parallel
+#pragma omp parallel if (n >= exec.serial_below)
       {
         const std::size_t nt = omp_get_num_threads(), t = omp_get_thread_num();
         const std::size_t lo = n * t / nt, hi = n * (t + 1) / nt;
@@ -149,10 +158,10 @@ struct backend_std {
   // Used only when threaded: sequential backends, including threaded without OpenMP, run
   // roots in a plain host loop.
   template <class F, class Exec>
-  static void for_each_index(const std::size_t n, const F &f, const Exec &) {
+  static void for_each_index(const std::size_t n, const F &f, const Exec &exec) {
     std::atomic<bool> failed = false;
     std::exception_ptr error;
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (n >= exec.serial_below)
     for (std::size_t i = 0; i < n; ++i) {
       if (failed.load(std::memory_order_relaxed)) continue;
       try {
